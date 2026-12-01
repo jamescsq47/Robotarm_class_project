@@ -76,8 +76,15 @@ static void check_pick(unsigned offset,uint32_t began)
       int end=ends[stage][i];
       int prev=n==1?500:samples[offset+n-2].p[i];
       int steps=(int)(durations[stage]/20);
-      int max_step=(abs(end-begin)+steps-1)/steps;
+      int max_step=(5*abs(end-begin)+4*steps-1)/(4*steps);
       assert(abs((int)s->p[i]-prev)<=max_step);
+      /* A linear ramp moves 20% of the way by the first fifth.
+         Eased motion must only cover 12.5%, symmetrically at both ends. */
+      unsigned step=n-first+1;
+      if (5U*step==(unsigned)steps)
+        assert(abs(8*((int)s->p[i]-begin)-(end-begin))<=4);
+      if (5U*step==4U*(unsigned)steps)
+        assert(abs(8*(end-(int)s->p[i])-(end-begin))<=4);
       if(end>=begin) assert(s->p[i]>=prev && s->p[i]<=end);
       else assert(s->p[i]<=prev && s->p[i]>=end);
     }
@@ -102,7 +109,7 @@ static void check_reset(void)
     assert((uint32_t)(s->tick-began)==n*20U);
     for(unsigned i=0;i<6;i++){
       int previous=n==1?from[i]:samples[offset+n-2].p[i];
-      int bound=((int)from[i]-500+249)/250;
+      int bound=(5*((int)from[i]-500)+999)/1000;
       assert(s->p[i]<=previous && s->p[i]>=500);
       assert(previous-s->p[i]<=bound);
     }

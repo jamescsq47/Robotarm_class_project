@@ -5,6 +5,19 @@ static uint16_t current_pulse[SERVO_COUNT];
 static int16_t current_pose[SERVO_COUNT];
 static uint8_t initialized;
 static uint8_t moving;
+
+/* Ramp the speed over the first and last fifth of each move.
+ * The constant-speed section peaks at 1.25 times the mean speed. */
+static float move_progress(uint32_t step, uint32_t steps)
+{
+  float t = (float)step / (float)steps;
+  if (t < 0.2f) return 3.125f * t * t;
+  if (t > 0.8f) {
+    float remaining = 1.0f - t;
+    return 1.0f - 3.125f * remaining * remaining;
+  }
+  return 1.25f * t - 0.125f;
+}
 ServoStatus Servo_Init(void)
 {
   if (moving) return SERVO_BUSY;
@@ -46,9 +59,10 @@ ServoStatus Servo_MoveTo(const int16_t pose[SERVO_COUNT],uint32_t duration_ms)
   for (uint32_t step=1;step<=steps;++step) {
     tick+=SERVO_RAMP_STEP_MS;
     while ((int32_t)(HAL_GetTick()-tick)<0) __WFI();
+    float progress = move_progress(step, steps);
     for (unsigned i=0;i<SERVO_COUNT;++i) {
       int32_t delta=(int32_t)target[i]-(int32_t)current_pulse[i];
-      pulse[i]=(uint16_t)((int32_t)current_pulse[i]+delta*(int32_t)step/(int32_t)steps);
+      pulse[i]=(uint16_t)(current_pulse[i] + delta * progress + 0.5f);
     }
     Servo_PWM_SetPulses(pulse);
   }

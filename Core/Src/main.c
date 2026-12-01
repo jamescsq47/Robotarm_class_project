@@ -1,5 +1,5 @@
 /* USER CODE BEGIN Header */
-/* Example: initialize, explicitly run pick_above once, then hold. */
+/* Run one pick_above and reset sequence at startup, then hold zero. */
 /* USER CODE END Header */
 #include "main.h"
 #include "tim.h"
@@ -14,7 +14,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   if (RobotArm_Init()!=SERVO_OK) Error_Handler();
   if (RobotArm_PickAbove()!=SERVO_OK) Error_Handler();
-  /* To return to zero, explicitly call RobotArm_Reset() here or later. */
+  if (RobotArm_Reset()!=SERVO_OK) Error_Handler();
   /* USER CODE END 2 */
   while (1)
   {

@@ -1,13 +1,21 @@
 #pragma once
 #include <stdint.h>
 typedef struct { volatile uint32_t BSRR; } GPIO_TypeDef;
-typedef struct { volatile uint32_t CR1,DIER,EGR,SR,CNT,CCR1; } TIM_TypeDef;
+typedef struct { volatile uint32_t CR1,DIER,EGR,SR,CNT,CCR1,CCR3,PSC,ARR,CCER,CCMR2; } TIM_TypeDef;
 extern GPIO_TypeDef mock_a,mock_b,mock_c;
 extern TIM_TypeDef mock_tim;
+extern TIM_TypeDef mock_gripper_tim;
 #define GPIOA (&mock_a)
 #define GPIOB (&mock_b)
 #define GPIOC (&mock_c)
 #define TIM2 (&mock_tim)
+#define TIM3 (&mock_gripper_tim)
+#define TIM_CCMR2_OC3M_1 (1U<<5)
+#define TIM_CCMR2_OC3M_2 (1U<<6)
+#define TIM_CCMR2_OC3PE  (1U<<3)
+#define TIM_CCER_CC3E (1U<<8)
+#define GPIO_MODE_AF_PP 2U
+#define GPIO_AF2_TIM3 2U
 #define GPIO_PIN_0 1U
 #define GPIO_PIN_1 2U
 #define GPIO_PIN_3 8U
@@ -28,10 +36,11 @@ extern TIM_TypeDef mock_tim;
 #define TIM_DIER_CC1IE 2U
 #define HAL_OK 0
 #define __HAL_RCC_TIM2_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_TIM3_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_GPIOA_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_GPIOC_CLK_ENABLE() ((void)0)
-typedef struct {uint32_t Pin,Mode,Pull,Speed;} GPIO_InitTypeDef;
+typedef struct {uint32_t Pin,Mode,Pull,Speed,Alternate;} GPIO_InitTypeDef;
 typedef struct {TIM_TypeDef *Instance; struct {uint32_t Prescaler,CounterMode,Period,ClockDivision,AutoReloadPreload;} Init;} TIM_HandleTypeDef;
 static inline void HAL_GPIO_Init(GPIO_TypeDef *p,GPIO_InitTypeDef *g){(void)p;(void)g;}
 void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *);

@@ -2,6 +2,17 @@
 
 用于 STM32F407ZGT6。提供两个阻塞式动作接口：`pick_above`（抓取、搬运、松爪）和 `reset`（从记录的目标姿态用 5 秒回零）。
 
+## 平滑运动版（SmoothM4）
+
+| 改动位置 | 行为与效果 |
+|---|---|
+| `Core/Src/main.c` | 上电输出全零，执行一次抓取、搬运和松爪，再用 5 秒回零并保持。整套动作约 22.3 秒。 |
+| `Core/Src/servo.c` | 抓取与复位共用加减速轨迹。每段前 20% 时间加速，中间 60% 匀速，最后 20% 减速。目标速度从零起步、回到零结束，各轴按原定时间同步到达指令终点。 |
+| `Core/Src/tim.c`、`robotarm.ioc` | 夹爪 P6 仍接 PB0，由 TIM3_CH3 硬件生成 50 Hz 脉冲，脉宽在帧边界更新，消除软件中断响应延迟对夹爪脉冲边沿的影响。 |
+| `cmake/`、`CMakeLists.txt` | 修复浮点运行库含有 Cortex-M4 无法执行的 ARM 状态指令、导致第一段运动停住的问题。支持选择带 Cortex-M4 Thumb 运行库的工具链，构建时检查最终 ELF，再生成烧录文件。 |
+
+验证结果：在 Cortex-M4 模拟器中，固件完成抓取和复位，共输出 1051 组六路指令，最后回到全零。开发板已完成烧录、回读校验和启动。实际运动的平滑程度和夹爪抖动幅度仍待实机测量。
+
 ## 接线
 
 数组角度依次对应 P1～P6。
@@ -29,13 +40,13 @@ if (RobotArm_PickAbove() != SERVO_OK) Error_Handler();  // 执行 pick_above
 if (RobotArm_Reset() != SERVO_OK) Error_Handler();      // 用5秒回全零
 ```
 
-- `RobotArm_Init()` 只初始化并命令全零；重复调用不会改变已有姿态。内部已配置 GPIO/TIM2，不必另调 `MX_TIM2_Init()`。
+- `RobotArm_Init()` 首次调用时配置 GPIO、TIM2 和 TIM3，并命令全零。重复调用保留已有姿态。
 - `RobotArm_PickAbove()` 要求记录的起点是全零，否则返回 `SERVO_START_POSE_MISMATCH`；需要再次抓取时先调用 `RobotArm_Reset()`。
 - `RobotArm_Reset()` 从最近完成的指令姿态插值回零，不写死抓取结束位置。
 - `RobotArm_GetCommandedPose(out)` 读取记录的六个角度。
 - 返回值为 `ServoStatus`；错误定义见 [servo.h](Core/Inc/servo.h)。接口须从同一主循环/任务串行调用，不在中断中调用。
 
-[main.c](Core/Src/main.c) 是完整示例：初始化后显式抓取一次，随后保持；默认不自动复位、不循环。仅调用初始化不会触发抓取。
+完整示例在初始化后依次调用抓取和复位，各执行一次。[main.c](Core/Src/main.c)
 
 ## pick_above 动作
 
@@ -48,7 +59,7 @@ if (RobotArm_Reset() != SERVO_OK) Error_Handler();      // 用5秒回全零
 | 3 | [0,90,90,35,0,90] | 3秒 | — |
 | 4 | [180,90,90,35,0,90] | 2秒 | — |
 | 5 | [180,60,0,0,0,90] | 3秒 | — |
-| 6 | [180,60,0,0,0,0] | 1秒 | 持续保持 |
+| 6 | [180,60,0,0,0,0] | 1秒 | 抓取结束，示例随即调用复位 |
 
 搬运中夹爪保持 90°，最后打开到 0°。函数约耗时 17.24 秒，包含各段末 40ms 的 PWM 帧生效余量。`reset` 约耗时 5.04 秒。
 
@@ -60,7 +71,7 @@ if (RobotArm_Reset() != SERVO_OK) Error_Handler();      // 用5秒回全零
 | 增减动作段数 | 同时修改 [servo_motion.h](Core/Inc/servo_motion.h) 的 `PICK_ABOVE_STAGE_COUNT` |
 | 修改复位时间 | [robotarm_actions.c](Core/Src/robotarm_actions.c) 的 `RobotArm_Reset()`，当前为 `5000U` |
 | 新增命名动作 | 在 `robotarm_actions.h/.c` 增加接口，复用 `Servo_MoveTo()` |
-| 修改接线 | [tim.c](Core/Src/tim.c)：同步修改 `ports[]/pins[]`、GPIO 时钟/初始化，以及帧开始时拉高 GPIO 的掩码；并同步 `robotarm.ioc` |
+| 修改接线 | P1～P5 在 `tim.c` 中配置 GPIO、`ports[]/pins[]` 和帧起始掩码。P6 使用 PB0 的 TIM3_CH3 复用功能。变更时同步更新 `robotarm.ioc`。 |
 
 例如，单段数据 `{{0,135,10,35,0,0},5000U,1000U}` 表示用 5 秒到目标，再保持 1 秒。
 
@@ -76,6 +87,8 @@ if (Servo_MoveTo(target, 2000U) != SERVO_OK) Error_Handler();
 ## 构建与下载
 
 需要 Arm GNU Toolchain（`arm-none-eabi-gcc` 等）、CMake ≥ 3.22、Ninja，并将这些工具加入 PATH。
+
+选择包含 Cortex-M4 Thumb 运行库的工具链。使用其他 GNU 工具前缀时，可在首次配置时传入 `-DARM_GNU_PREFIX=<路径及前缀>`。
 
 ```sh
 cmake --preset Debug
@@ -105,10 +118,10 @@ ctest --test-dir build/host-tests --output-on-failure
 
 ## 硬件与位置约定
 
-- 时钟：HSI 16MHz，AHB/APB1/APB2 不分频。TIM2 被本模块独占；不要直接套用不同的系统时钟。
-- PWM：50Hz，0°/90°/180°分别对应 500/1500/2500μs。PC3/PC4 没有硬件 PWM 复用，六路通过 TIM2 中断驱动 GPIO。
+- 时钟为 HSI 16MHz，AHB/APB1/APB2 均不分频。舵机模块使用 TIM2 和 TIM3。
+- PWM 频率为 50Hz，0°/90°/180° 分别对应 500/1500/2500μs。TIM2 中断驱动 P1～P5，TIM3_CH3 直接输出 P6 波形。
 - 记录的是指令位置，不是传感器反馈。上电第一次定位速度不受控；复位依赖舵机正常跟随、持续供电且未被外力改变。断电、堵转或手动扳动后，记录不代表实际位置。
-- 本项目使用关节角线性插值，没有碰撞检测。机械零点、方向和安全角度需按实际安装校准。
+- 各关节共享同一加减速进度。机械零点、方向和安全角度需按实际安装校准，当前工程未集成碰撞检测。
 - `robotarm.ioc` 供 CubeMX 查看配置；重新生成时需保留自定义 `tim.c` 和 `TIM2_IRQHandler`，检查 CMake 集成。
 
 HAL/CMSIS 依赖已附带，保留各自许可证：[HAL](Drivers/STM32F4xx_HAL_Driver/LICENSE.md)、[CMSIS Core](Drivers/CMSIS/LICENSE.txt)、[CMSIS Device F4](Drivers/CMSIS/Device/ST/STM32F4xx/LICENSE.md)。
