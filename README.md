@@ -1,127 +1,116 @@
-# STM32F407 六轴机械臂动作模块
+# STM32F407ZGT6 小车与六轴机械臂
 
-用于 STM32F407ZGT6。提供两个阻塞式动作接口：`pick_above`（抓取、搬运、松爪）和 `reset`（从记录的目标姿态用 5 秒回零）。
+工程目标为 STM32F407ZGT6（LQFP144），使用板载 8 MHz HSE，SYSCLK 168 MHz。CubeMX 配置在 [car_and_arm.ioc](car_and_arm.ioc)。小车按 `learningL298N` 目录中实际使用的 **两块 MX1919** 模块接线。
 
-## 平滑运动版（SmoothM4）
-
-| 改动位置 | 行为与效果 |
-|---|---|
-| `Core/Src/main.c` | 上电输出全零，执行一次抓取、搬运和松爪，再用 5 秒回零并保持。整套动作约 22.3 秒。 |
-| `Core/Src/servo.c` | 抓取与复位共用加减速轨迹。每段前 20% 时间加速，中间 60% 匀速，最后 20% 减速。目标速度从零起步、回到零结束，各轴按原定时间同步到达指令终点。 |
-| `Core/Src/tim.c`、`robotarm.ioc` | 夹爪 P6 仍接 PB0，由 TIM3_CH3 硬件生成 50 Hz 脉冲，脉宽在帧边界更新，消除软件中断响应延迟对夹爪脉冲边沿的影响。 |
-| `cmake/`、`CMakeLists.txt` | 修复浮点运行库含有 Cortex-M4 无法执行的 ARM 状态指令、导致第一段运动停住的问题。支持选择带 Cortex-M4 Thumb 运行库的工具链，构建时检查最终 ELF，再生成烧录文件。 |
-
-验证结果：在 Cortex-M4 模拟器中，固件完成抓取和复位，共输出 1051 组六路指令，最后回到全零。开发板已完成烧录、回读校验和启动。实际运动的平滑程度和夹爪抖动幅度仍待实机测量。
+机械臂沿用上游 `919e61e` 的抓取动作、角度映射和平滑加减速曲线。每段前 20% 加速，中间 60% 匀速，后 20% 减速，六轴按原定时长同步到达。动作交由主循环逐步推进，抓取期间仍能处理串口和停车指令。上电后等待串口指令，舵机脉冲由 `arm enable` 开启。
 
 ## 接线
 
-数组角度依次对应 P1～P6。
+IOC 的 User Label 写的是线对面模块的端口。有线模块的 GND 与 STM32 GND 相连，UART 使用 **3.3 V TTL**。
 
-| 关节 | 功能 | STM32 信号引脚 |
-|---|---|---|
-| P1 | 底座旋转 | PA1 |
-| P2 | 肩部俯仰 | PC3 |
-| P3 | 肘部俯仰 | PA3 |
-| P4 | 腕部俯仰 | PA5 |
-| P5 | 夹爪旋转 | PC4 |
-| P6 | 夹爪开合 | PB0 |
+| 模块 | STM32 引脚 | IOC User Label | 模块端 |
+| --- | --- | --- | --- |
+| MPU6050，I²C1 100 kHz | PB6 | `MPU6050_SCL` | SCL |
+| | PB7 | `MPU6050_SDA` | SDA |
+| 左侧 MX1919，TIM3 1 kHz | PB0 | `MX1919_LEFT_IN1_IN3` | IN1 + IN3 |
+| | PB1 | `MX1919_LEFT_IN2_IN4` | IN2 + IN4 |
+| 右侧 MX1919，TIM2 1 kHz | PA15 | `MX1919_RIGHT_IN1_IN3` | IN1 + IN3 |
+| | PA1 | `MX1919_RIGHT_IN2_IN4` | IN2 + IN4 |
+| RPLIDAR C1，UART4 460800 | PC10 TX | `RPLIDAR_RXD` | C1 RX |
+| | PC11 RX | `RPLIDAR_TXD` | C1 TX |
+| Zigbee DL-20，UART5 9600 | PC12 TX | `ZIGBEE_RXD` | DL-20 RX |
+| | PD2 RX | `ZIGBEE_TXD` | DL-20 TX |
+| 电脑 USB-TTL，USART3 115200 | PB10 TX | `USBTTL_RXD` | USB-TTL RXD |
+| | PB11 RX | `USBTTL_TXD` | USB-TTL TXD |
+| 树莓派 4 Model B，USART2 115200 | PD5 TX | `RASPI_GPIO15_RXD` | GPIO15 RXD，物理 10 脚 |
+| | PD6 RX | `RASPI_GPIO14_TXD` | GPIO14 TXD，物理 8 脚 |
+| | GND | | GND，物理 6 脚 |
+| 机械臂，TIM5 调度 50 Hz | **PC0** | `ARM_P1_SIG` | P1 底座旋转 |
+| | PC3 | `ARM_P2_SIG` | P2 肩部 |
+| | PA3 | `ARM_P3_SIG` | P3 肘部 |
+| | PA5 | `ARM_P4_SIG` | P4 腕部 |
+| | PC4 | `ARM_P5_SIG` | P5 夹爪旋转 |
+| 夹爪，TIM4 CH3 硬件 PWM 50 Hz | **PB8** | `ARM_P6_SIG` | P6 夹爪开合，从旧整合版的 PC1 移到 PB8 |
+| ST-LINK，SWD | PA13 | `STLINK_SWDIO` | SWDIO |
+| | PA14 | `STLINK_SWCLK` | SWCLK |
+| | GND，建议同时接 NRST 及探针要求的目标参考电压 | | GND、NRST、VTref（按探针丝印） |
+| 板载 HSE | PH0 / PH1 | `BOARD_HSE_IN` / `BOARD_HSE_OUT` | 板载晶振 |
 
-舵机使用符合其规格的外部电源，电源 GND 与 STM32 GND 共地；信号线接上述引脚。不要用 STM32 的 3.3V 给舵机供电。
+- **电机**。每块 MX1919 控制同一侧车轮。两组桥共享该侧的方向输入，每个电机单独接一组功率输出。复核模块丝印、供电和电机额定电压。首次运行架空车轮；如某侧方向相反，断电后对调该侧相应电机的两根输出线。
+- **舵机**。使用符合舵机规格的外部电源。上电时六路信号为低，收到 `arm enable` 后才开始发送 500 µs 零位脉冲。确认各舵机的机械零位、行程及供电后再带载执行。角度为指令角度，控制器没有位置反馈或碰撞检测。
+- **MPU6050**。用 3.3 V 供电，SCL、SDA 上拉至 3.3 V，模块自带上拉时直接使用。AD0 接 GND 对应 0x68，接 3.3 V 对应 0x69。INT/XDA/XCL 可留空。
+- **雷达**。C1 用独立稳压 5 V，STM32 接 C1 的四线 UART 端。使用 STM32 的 TX 时，断开原 USB 转接板的数据连接。C1 的转动由 `lidar start` / `lidar stop` 控制。其 RX 使用 DMA1 Stream 2 / Channel 4 循环接收。 [思岚 C1 数据手册](https://bucket-download.slamtec.com/9049dfabcba70679557103820a8b6e1dfe938f27/SLAMTEC_rplidar_datasheet_C1_v1.1_cn.pdf)
+- **串口**。四个 UART 均为 8N1、无流控。USB-TTL 只接 TXD、RXD、GND，板子独立供电。若板载 CH340 的 TX 已接 PB11，可直接用板载串口。外置 USB-TTL 接入前先断开板载 TX 路径，避免两个 TX 同时驱动 PB11。树莓派独立供电，只接数据线与地线。若开发板另有 LCD/FSMC 扩展，确认它没有同时占用 PD5、PD6。
 
-## 怎么调用
+## 电脑串口指令
 
-先执行 `HAL_Init()` 和本工程的 `SystemClock_Config()`，再调用：
+串口助手选择 USART3 对应的 COM，设置 115200、8N1，使用 ASCII 文本，勾选发送回车或换行。上电提示为 `READY CAR_ARM F407 protocol=1`。已启动时可发 `ping`，收到 `OK PONG` 即可确认链路。树莓派 USART2 使用同一协议，回复只发回提问的串口。
 
-```c
-#include "robotarm_actions.h"
+| 命令 | 功能 |
+| --- | --- |
+| `help` / `status` | 查看指令、车轮目标与当前 PWM、剩余运动时间、机械臂和雷达状态 |
+| `car 25 25 1000` | 左右各正向 25%，运行 1000 ms；签名格式为 `car 左 右 [毫秒]`，`m` 是别名 |
+| `car -25 -25 1000` / `car -25 25 1000` | 后退 / 差速转向 |
+| `car stop` | 小车四路电机输入立即为低，车轮滑行 |
+| `arm enable` / `arm disable` | 开启舵机输出并命令全零 / 停止舵机脉冲，负载可能失去保持力 |
+| `arm move 30 60 90 45 20 10 2000` | 2 秒平滑移动到六个关节目标角度 |
+| `arm reset` / `arm pick` | 用 5 秒回零 / 从零位执行原抓取搬运，约 17.24 秒 |
+| `arm status` / `arm stop` | 查询指令角度 / 中止动作并保持最后下发的角度 |
+| `stop` / `!` | 停小车并中止机械臂动作，机械臂保持最后指令角度。发送 `!` 无需回车，之后先补发换行再发新命令 |
+| `imu` | MPU6050 六轴数据，单位 mg、mdps，以及样本年龄和 I²C 地址 |
+| `lidar start` / `lidar stop` / `lidar status` | 开始或停止扫描，查看健康码、帧和距离摘要 |
+| `lidar frame` | 导出最近一整圈 360 格，供电脑或树莓派读取 |
+| `zigbee status` / `zigbee send hello` | 查询 DL-20 最近一行和收包统计 / 发送一行透传文本 |
 
-if (RobotArm_Init() != SERVO_OK) Error_Handler();       // 首次直接输出全零
-if (RobotArm_PickAbove() != SERVO_OK) Error_Handler();  // 执行 pick_above
-if (RobotArm_Reset() != SERVO_OK) Error_Handler();      // 用5秒回全零
+小车左右占空比范围为 -80～80，带方向。运动时长范围为 100～10000 ms，省略时为 1000 ms。到期直接滑行停机，持续移动时可在到期前发送新命令续期。PWM 每 10 ms 最多增加一个百分点，换向前至少全低 500 ms。两路控制口发往同一机构的目标以最后接受的一条为准。机械臂在运动中会拒绝新的移动目标，发送 `arm stop` 后可以重新下达。角度范围 0～180°，动作时间为 20～600000 ms，且为 20 ms 的整数倍。
+
+普通命令以 CR、LF 或 CRLF 结束，最长 191 个字符。控制口把 `!` 保留为停车字符。收到时会清除两路控制口当时排队的指令，并中止当前运动。UART 错误或坏行会丢弃损坏输入并停止运动。DL-20 的接收文本保存在状态中供查询，支持原 MagicWand 的文本遥测格式。无线端输入仅作为数据处理。设备未接或数据过期时，查询会返回 `ERR` 或显式的过期状态。雷达和 IMU 数据可供树莓派使用，小车移动由串口命令控制。
+
+## 树莓派串口
+
+在 Raspberry Pi OS 执行 `sudo raspi-config`，进入 **Interface Options → Serial Port**。关闭登录控制台，启用硬件串口，重启后检查 `ls -l /dev/serial0`。设备节点通常由 `dialout` 组授权。 [Raspberry Pi 官方 UART 配置](https://www.raspberrypi.com/documentation/computers/configuration.html#configuring-uarts)
+
+例如装好 `python3-serial` 后，可在树莓派终端运行下面的连通性检查。
+
+```bash
+python3 - <<'PY'
+import serial
+
+with serial.Serial("/dev/serial0", 115200, timeout=1) as port:
+    port.reset_input_buffer()
+    for command in (b"ping", b"status", b"imu"):
+        port.write(command + b"\n")
+        print(port.readline().decode("ascii", errors="replace").strip())
+PY
 ```
 
-- `RobotArm_Init()` 首次调用时配置 GPIO、TIM2 和 TIM3，并命令全零。重复调用保留已有姿态。
-- `RobotArm_PickAbove()` 要求记录的起点是全零，否则返回 `SERVO_START_POSE_MISMATCH`；需要再次抓取时先调用 `RobotArm_Reset()`。
-- `RobotArm_Reset()` 从最近完成的指令姿态插值回零，不写死抓取结束位置。
-- `RobotArm_GetCommandedPose(out)` 读取记录的六个角度。
-- 返回值为 `ServoStatus`；错误定义见 [servo.h](Core/Inc/servo.h)。接口须从同一主循环/任务串行调用，不在中断中调用。
+使用 `lidar frame` 时按 `FRAME_BEGIN id bins age_ms`、多行 `FRAME_DATA id 起始角度 距离…`、`FRAME_END id` 收齐同一 ID 的 360 格。每格代表 1°，从 0° 开始，距离单位 mm，0 表示未知。角度以雷达自身坐标为准；车头方向要根据实际安装标定。自动程序可用短时 `car` 命令及续期控制车轮，同时按需读取传感器。
 
-完整示例在初始化后依次调用抓取和复位，各执行一次。[main.c](Core/Src/main.c)
+## 编译和烧录
 
-## pick_above 动作
+将带 Cortex-M4 Thumb 硬浮点运行库的 Arm GNU 工具链、CMake 3.22 或更新版本和 Ninja 加入 PATH。可以使用 STM32CubeCLT 自带的工具链。首次配置时可用 `-DARM_GNU_PREFIX=<路径及前缀>` 指定另一套 GNU 工具。在本工程根目录运行。
 
-上电初始化直接命令 `[0,0,0,0,0,0]`，之后按下表同步渐变：
-
-| 顺序 | 目标角度 [P1,P2,P3,P4,P5,P6] | 运动时间 | 随后保持 |
-|---|---|---|---|
-| 1 | [0,135,10,35,0,0] | 5秒 | 1秒 |
-| 2 | [0,135,10,35,0,90] | 2秒 | — |
-| 3 | [0,90,90,35,0,90] | 3秒 | — |
-| 4 | [180,90,90,35,0,90] | 2秒 | — |
-| 5 | [180,60,0,0,0,90] | 3秒 | — |
-| 6 | [180,60,0,0,0,0] | 1秒 | 抓取结束，示例随即调用复位 |
-
-搬运中夹爪保持 90°，最后打开到 0°。函数约耗时 17.24 秒，包含各段末 40ms 的 PWM 帧生效余量。`reset` 约耗时 5.04 秒。
-
-## 怎么修改
-
-| 需求 | 修改位置 |
-|---|---|
-| 修改抓取姿态、运动时间、保持时间 | [servo_motion.c](Core/Src/servo_motion.c) 的 `pick_above_stages`；时间单位为毫秒 |
-| 增减动作段数 | 同时修改 [servo_motion.h](Core/Inc/servo_motion.h) 的 `PICK_ABOVE_STAGE_COUNT` |
-| 修改复位时间 | [robotarm_actions.c](Core/Src/robotarm_actions.c) 的 `RobotArm_Reset()`，当前为 `5000U` |
-| 新增命名动作 | 在 `robotarm_actions.h/.c` 增加接口，复用 `Servo_MoveTo()` |
-| 修改接线 | P1～P5 在 `tim.c` 中配置 GPIO、`ports[]/pins[]` 和帧起始掩码。P6 使用 PB0 的 TIM3_CH3 复用功能。变更时同步更新 `robotarm.ioc`。 |
-
-例如，单段数据 `{{0,135,10,35,0,0},5000U,1000U}` 表示用 5 秒到目标，再保持 1 秒。
-
-也可以直接移动到自定义目标：
-
-```c
-const int16_t target[6] = {30,60,90,45,20,10};
-if (Servo_MoveTo(target, 2000U) != SERVO_OK) Error_Handler();
+```powershell
+cmake --preset Release
+cmake --build --preset Release
 ```
 
-角度范围 0～180°；运动时间必须是 20ms 的整数倍，范围 20～600000ms。非法输入会返回错误，不会自动截断或环绕。
+固件输出为 `build/Release/car_and_arm.elf`、`car_and_arm.hex`、`car_and_arm.bin`。在 STM32CubeProgrammer 选 ST-LINK / SWD，连接后下载并校验 HEX。也可以在 ST-LINK、目标板及其独立供电都接妥后执行。
 
-## 构建与下载
-
-需要 Arm GNU Toolchain（`arm-none-eabi-gcc` 等）、CMake ≥ 3.22、Ninja，并将这些工具加入 PATH。
-
-选择包含 Cortex-M4 Thumb 运行库的工具链。使用其他 GNU 工具前缀时，可在首次配置时传入 `-DARM_GNU_PREFIX=<路径及前缀>`。
-
-```sh
-cmake --preset Debug
-cmake --build --preset Debug
+```powershell
+STM32_Programmer_CLI -c port=SWD -w build/Release/car_and_arm.hex -v -rst
 ```
 
-输出位于 `build/Debug/robotarm.elf`、`robotarm.hex`、`robotarm.bin`。可使用 STM32CubeProgrammer 下载 HEX 并校验。
+BOOT0 接低电平，从 Flash 启动。首次上电可断开舵机和电机电源，先通过 `ping`、`status` 验证电脑和树莓派链路，再读 `imu`、跑雷达、查 Zigbee。随后架空车轮测试短时低占空比及停车，最后单独校准舵机。独立看门狗约 1 秒，更新由主循环完成。应用故障处理会先把运动输出拉低。
 
-本板 USB_UART Type-C 为 CH340 串口；串口下载前按住 KEY0，短按并松开 RST，再松开 KEY0。将下例 COM5 换成实际端口：
+CubeMX 使用 CMake 和 STM32Cube FW_F4 V1.28.3 生成初始化代码及 `cmake/stm32cubemx/CMakeLists.txt`。应用主体在 `App/`，上游动作轨迹与姿态数据在 `Core/Src/servo_motion.c`。再次生成时保留 USER CODE，确认 `main.c` 的 `RobotApp_Init/Process` 和 `TIM5_IRQHandler` 的 `ArmPwm_IRQHandler` 都在。变更引脚后，同时检查 `RobotApp_FaultOutputs` 的 GPIO 分组。构建在生成 HEX 和 BIN 前检查 ELF 的 Thumb 指令映射。
 
-```sh
-STM32_Programmer_CLI -c port=COM5 br=38400 -w build/Debug/robotarm.hex -v
-STM32_Programmer_CLI -c port=COM5 br=38400 -g 0x08000000
-```
+## 离线测试
 
-启动后会执行 main.c 中的动作。也可使用 ST-LINK/SWD 下载。
+在原生 C 编译器环境中运行下列命令。Windows 可使用 Visual Studio 的 x64 开发者命令行。测试使用模拟寄存器和 HAL，接线、电源、机械零位及实体链路仍需上板确认。
 
-## 验证
-
-主机测试直接链接生产动作代码，用模拟时间/PWM 检查动作时序、180°底座目标、不同结束姿态的复位、重复调用及错误处理；PWM 测试另覆盖 10000 个模拟周期。使用本机原生 GCC（不是 Arm 交叉编译器）：
-
-```sh
-cmake -S tests -B build/host-tests -G Ninja -DCMAKE_C_COMPILER=gcc
+```powershell
+cmake -S tests -B build/host-tests -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/host-tests
 ctest --test-dir build/host-tests --output-on-failure
 ```
-
-## 硬件与位置约定
-
-- 时钟为 HSI 16MHz，AHB/APB1/APB2 均不分频。舵机模块使用 TIM2 和 TIM3。
-- PWM 频率为 50Hz，0°/90°/180° 分别对应 500/1500/2500μs。TIM2 中断驱动 P1～P5，TIM3_CH3 直接输出 P6 波形。
-- 记录的是指令位置，不是传感器反馈。上电第一次定位速度不受控；复位依赖舵机正常跟随、持续供电且未被外力改变。断电、堵转或手动扳动后，记录不代表实际位置。
-- 各关节共享同一加减速进度。机械零点、方向和安全角度需按实际安装校准，当前工程未集成碰撞检测。
-- `robotarm.ioc` 供 CubeMX 查看配置；重新生成时需保留自定义 `tim.c` 和 `TIM2_IRQHandler`，检查 CMake 集成。
-
-HAL/CMSIS 依赖已附带，保留各自许可证：[HAL](Drivers/STM32F4xx_HAL_Driver/LICENSE.md)、[CMSIS Core](Drivers/CMSIS/LICENSE.txt)、[CMSIS Device F4](Drivers/CMSIS/Device/ST/STM32F4xx/LICENSE.md)。

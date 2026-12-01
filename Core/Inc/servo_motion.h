@@ -13,3 +13,5 @@ typedef struct {
 extern const int16_t servo_zero_pose[SERVO_COUNT];
 extern const ArmStage pick_above_stages[PICK_ABOVE_STAGE_COUNT];
 int Servo_PoseToPulse(const int16_t pose[SERVO_COUNT], uint16_t pulse[SERVO_COUNT]);
+/* The acceleration profile used in the upstream arm firmware. */
+float Servo_MoveProgress(uint32_t step, uint32_t steps);

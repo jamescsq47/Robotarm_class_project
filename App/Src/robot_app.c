@@ -1,0 +1,363 @@
+#include "robot_app.h"
+#include "arm.h"
+#include "command.h"
+#include "i2c.h"
+#include "iwdg.h"
+#include "lidar_link.h"
+#include "mpu6050.h"
+#include "mx1919.h"
+#include "serial_link.h"
+#include <stdio.h>
+#include <string.h>
+
+#define FRAME_BATCH 30U
+
+typedef struct {
+  uint16_t distance[RP_BINS];
+  uint16_t next;
+  uint32_t id;
+  bool active;
+} FrameExport;
+
+static FrameExport exports[LINK_PI + 1U];
+static bool car_active, watchdog_reset;
+static uint32_t car_started, car_duration;
+static uint8_t stop_ack;
+static uint32_t zigbee_lines, zigbee_bad_lines, zigbee_rx_ms;
+static char zigbee_last[SERIAL_LINE_SIZE];
+
+static void CarStop(void)
+{
+  car_active = false;
+  MX1919_Stop();
+}
+
+static void StopMotion(void)
+{
+  CarStop();
+  Arm_Stop();
+}
+
+static void ReplyArm(SerialLink link, ArmResult result)
+{
+  static const char *const replies[] = {
+    "OK ARM\r\n", "ERR ARM_DISABLED\r\n", "ERR ARM_BUSY\r\n",
+    "ERR RANGE\r\n", "ERR ARM_NEEDS_ZERO\r\n"
+  };
+  (void)Serial_Send(link, replies[result]);
+}
+
+static void Status(SerialLink link, uint32_t now)
+{
+  char text[180];
+  uint32_t elapsed = now - car_started;
+  uint32_t remaining = car_active && elapsed < car_duration ? car_duration - elapsed : 0U;
+  (void)snprintf(text, sizeof(text),
+                 "DATA STATUS car_target=%d,%d car_pwm=%d,%d remaining_ms=%lu arm=%s lidar=%s wdog_reset=%u\r\n",
+                 MX1919_GetTarget(0U), MX1919_GetTarget(1U), MX1919_GetApplied(0U), MX1919_GetApplied(1U),
+                 (unsigned long)remaining, Arm_IsBusy() ? "moving" : (Arm_IsEnabled() ? "hold" : "disabled"),
+                 Lidar_GetStatus().state, (unsigned)watchdog_reset);
+  (void)Serial_Send(link, text);
+}
+
+static void ArmStatus(SerialLink link)
+{
+  char text[100];
+  int16_t pose[SERVO_COUNT];
+  if (!Arm_IsEnabled()) {
+    (void)Serial_Send(link, "DATA ARM state=disabled\r\n");
+    return;
+  }
+  Arm_GetPose(pose);
+  (void)snprintf(text, sizeof(text), "DATA ARM state=%s deg=%d,%d,%d,%d,%d,%d\r\n",
+                 Arm_IsBusy() ? "moving" : "hold", pose[0], pose[1], pose[2], pose[3], pose[4], pose[5]);
+  (void)Serial_Send(link, text);
+}
+
+static void ImuStatus(SerialLink link, uint32_t now)
+{
+  char text[166];
+  MPU6050_RawData data;
+  uint32_t age;
+  if (!MPU6050_GetSample(now, &data, &age)) {
+    (void)Serial_Send(link, "ERR IMU_UNAVAILABLE\r\n");
+    return;
+  }
+  (void)snprintf(text, sizeof(text),
+    "DATA IMU addr=0x%02X id=0x%02X age_ms=%lu accel_mg=%ld,%ld,%ld gyro_mdps=%ld,%ld,%ld\r\n",
+    (unsigned)MPU6050_GetAddress(), (unsigned)MPU6050_GetWhoAmI(), (unsigned long)age,
+    (long)MPU6050_AccelToMilliG(data.accel_x), (long)MPU6050_AccelToMilliG(data.accel_y),
+    (long)MPU6050_AccelToMilliG(data.accel_z), (long)MPU6050_GyroToMilliDps(data.gyro_x),
+    (long)MPU6050_GyroToMilliDps(data.gyro_y), (long)MPU6050_GyroToMilliDps(data.gyro_z));
+  (void)Serial_Send(link, text);
+}
+
+static void LidarStatusReply(SerialLink link, uint32_t now)
+{
+  char text[200];
+  LidarStatus status = Lidar_GetStatus();
+  const RpScan *scan = Lidar_FreshScan(now);
+  if (scan != NULL) {
+    (void)snprintf(text, sizeof(text),
+      "DATA LIDAR state=%s health=%u code=%u failures=%lu bad_nodes=%lu frame=%lu age_ms=%lu min_mm=%u min_angle_q6=%u valid=%lu\r\n",
+      status.state, (unsigned)status.health, (unsigned)status.health_code,
+      (unsigned long)status.failures, (unsigned long)status.bad_nodes,
+      (unsigned long)scan->frame_id, (unsigned long)(now - scan->completed_ms),
+      (unsigned)scan->minimum_mm, (unsigned)scan->minimum_angle_q6, (unsigned long)scan->valid);
+  } else {
+    (void)snprintf(text, sizeof(text), "DATA LIDAR state=%s health=%u code=%u failures=%lu bad_nodes=%lu frame=unavailable\r\n",
+      status.state, (unsigned)status.health, (unsigned)status.health_code,
+      (unsigned long)status.failures, (unsigned long)status.bad_nodes);
+  }
+  (void)Serial_Send(link, text);
+}
+
+static void StartExport(SerialLink link, uint32_t now)
+{
+  FrameExport *frame = &exports[link];
+  const RpScan *scan = Lidar_FreshScan(now);
+  if (frame->active || scan == NULL) {
+    (void)Serial_Send(link, frame->active ? "ERR FRAME_BUSY\r\n" : "ERR FRAME_UNAVAILABLE\r\n");
+    return;
+  }
+  char text[80];
+  memcpy(frame->distance, scan->distance_mm, sizeof(frame->distance));
+  frame->id = scan->frame_id;
+  frame->next = 0U;
+  (void)snprintf(text, sizeof(text), "FRAME_BEGIN %lu %u %lu\r\n",
+    (unsigned long)frame->id, RP_BINS, (unsigned long)(now - scan->completed_ms));
+  frame->active = Serial_Send(link, text);
+}
+
+static void ProcessExport(SerialLink link)
+{
+  FrameExport *frame = &exports[link];
+  if (!frame->active || !Serial_CanWrite(link)) return;
+  char text[240];
+  if (frame->next == RP_BINS) {
+    (void)snprintf(text, sizeof(text), "FRAME_END %lu\r\n", (unsigned long)frame->id);
+    if (Serial_Send(link, text)) frame->active = false;
+    return;
+  }
+
+  int used = snprintf(text, sizeof(text), "FRAME_DATA %lu %u", (unsigned long)frame->id, (unsigned)frame->next);
+  uint16_t end = (uint16_t)(frame->next + FRAME_BATCH);
+  if (end > RP_BINS) end = RP_BINS;
+  for (uint16_t i = frame->next; i < end; ++i) {
+    used += snprintf(text + used, sizeof(text) - (size_t)used, " %u", (unsigned)frame->distance[i]);
+  }
+  memcpy(text + used, "\r\n", 3U);
+  if (Serial_Send(link, text)) frame->next = end;
+}
+
+static void ZigbeeStatus(SerialLink link, uint32_t now)
+{
+  char text[300];
+  if (zigbee_lines == 0U) {
+    (void)snprintf(text, sizeof(text), "DATA ZIGBEE lines=0 bad=%lu state=waiting\r\n",
+                   (unsigned long)zigbee_bad_lines);
+  } else {
+    uint32_t age = now - zigbee_rx_ms;
+    (void)snprintf(text, sizeof(text), "DATA ZIGBEE lines=%lu bad=%lu age_ms=%lu state=%s text=%s\r\n",
+                   (unsigned long)zigbee_lines, (unsigned long)zigbee_bad_lines, (unsigned long)age,
+                   age > 2000U ? "stale" : "fresh", zigbee_last);
+  }
+  (void)Serial_Send(link, text);
+}
+
+static void ZigbeeSend(SerialLink link, const char *payload)
+{
+  char text[SERIAL_LINE_SIZE + 2U];
+  (void)snprintf(text, sizeof(text), "%s\r\n", payload);
+  bool submitted = Serial_Send(LINK_ZIGBEE, text);
+  (void)Serial_Send(link, submitted ? "OK ZIGBEE_QUEUED\r\n" : "ERR ZIGBEE_BUSY\r\n");
+}
+
+static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
+{
+  switch (cmd->kind) {
+    case CMD_EMPTY:
+      break;
+    case CMD_HELP:
+      (void)Serial_Send(link, "OK HELP\r\nping | status | stop | !\r\n"
+        "car LEFT RIGHT [MS] | car stop\r\n"
+        "arm enable | disable | status | stop | reset | pick\r\n"
+        "arm move P1 P2 P3 P4 P5 P6 MS\r\n"
+        "imu | lidar start | lidar stop | lidar status | lidar frame\r\n"
+        "zigbee status | zigbee send TEXT\r\n");
+      break;
+    case CMD_PING:
+      (void)Serial_Send(link, "OK PONG\r\n");
+      break;
+    case CMD_STATUS:
+      Status(link, now);
+      break;
+    case CMD_STOP:
+      StopMotion();
+      (void)Serial_Send(link, "OK STOP\r\n");
+      break;
+    case CMD_CAR:
+      if (cmd->values[0] == 0 && cmd->values[1] == 0) {
+        CarStop();
+      } else {
+        car_started = now;
+        car_duration = cmd->duration_ms;
+        car_active = true;
+        MX1919_SetDuty(cmd->values[0], cmd->values[1]);
+      }
+      (void)Serial_Send(link, "OK CAR\r\n");
+      break;
+    case CMD_CAR_STOP:
+      CarStop();
+      (void)Serial_Send(link, "OK CAR_STOP\r\n");
+      break;
+    case CMD_ARM_ENABLE:
+      Arm_Enable();
+      ReplyArm(link, ARM_OK);
+      break;
+    case CMD_ARM_DISABLE:
+      Arm_Disable();
+      ReplyArm(link, ARM_OK);
+      break;
+    case CMD_ARM_MOVE:
+      ReplyArm(link, Arm_Move(cmd->values, cmd->duration_ms, now));
+      break;
+    case CMD_ARM_RESET:
+      ReplyArm(link, Arm_Move(servo_zero_pose, 5000U, now));
+      break;
+    case CMD_ARM_PICK:
+      ReplyArm(link, Arm_Pick(now));
+      break;
+    case CMD_ARM_STOP:
+      Arm_Stop();
+      ReplyArm(link, ARM_OK);
+      break;
+    case CMD_ARM_STATUS:
+      ArmStatus(link);
+      break;
+    case CMD_IMU:
+      ImuStatus(link, now);
+      break;
+    case CMD_LIDAR_START:
+    case CMD_LIDAR_STOP:
+      Lidar_Request(cmd->kind == CMD_LIDAR_START);
+      (void)Serial_Send(link, "OK LIDAR_QUEUED\r\n");
+      break;
+    case CMD_LIDAR_STATUS:
+      LidarStatusReply(link, now);
+      break;
+    case CMD_LIDAR_FRAME:
+      StartExport(link, now);
+      break;
+    case CMD_ZIGBEE_STATUS:
+      ZigbeeStatus(link, now);
+      break;
+    case CMD_ZIGBEE_SEND:
+      ZigbeeSend(link, cmd->text);
+      break;
+    case CMD_RANGE:
+      (void)Serial_Send(link, "ERR RANGE\r\n");
+      break;
+    case CMD_INVALID:
+      (void)Serial_Send(link, "ERR COMMAND\r\n");
+      break;
+  }
+}
+
+static bool CheckEmergency(void)
+{
+  uint8_t sources = Serial_TakeEmergency();
+  if (sources != 0U) {
+    StopMotion();
+    stop_ack |= sources;
+  }
+  return sources != 0U;
+}
+
+static void PollControl(SerialLink link)
+{
+  CheckEmergency();
+  if (!Serial_CanWrite(link)) return;
+  uint8_t bit = (uint8_t)(1U << link);
+  if ((stop_ack & bit) != 0U) {
+    if (Serial_Send(link, "OK STOP\r\n")) stop_ack &= (uint8_t)~bit;
+    return;
+  }
+
+  const char *line;
+  uint32_t now = HAL_GetTick();
+  LineResult result = Serial_ReadLine(link, now, &line);
+  if (result == LINE_INVALID) {
+    StopMotion();
+    (void)Serial_Send(link, "ERR RX_LINE\r\n");
+  } else if (result == LINE_READY) {
+    char input[SERIAL_LINE_SIZE];
+    strcpy(input, line);
+    Command cmd = Command_Parse(input);
+    if (!CheckEmergency()) Dispatch(link, &cmd, now);
+  }
+}
+
+void RobotApp_Init(void)
+{
+  watchdog_reset = __HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST) != RESET;
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+  if (!MX1919_Init()) Error_Handler();
+  Serial_Init();
+  uint32_t now = HAL_GetTick();
+  Lidar_Init(now);
+  MPU6050_Begin(&hi2c1, now);
+  (void)Serial_Send(LINK_PC, "READY CAR_ARM F407 protocol=1\r\n");
+}
+
+void RobotApp_Process(void)
+{
+  Serial_Service();
+  CheckEmergency();
+  uint32_t now = HAL_GetTick();
+  if (car_active && now - car_started >= car_duration) CarStop();
+  MX1919_Process(now);
+  Arm_Process(now);
+
+  PollControl(LINK_PC);
+  PollControl(LINK_PI);
+  ProcessExport(LINK_PC);
+  ProcessExport(LINK_PI);
+
+  const char *line;
+  LineResult received = Serial_ReadLine(LINK_ZIGBEE, HAL_GetTick(), &line);
+  if (received == LINE_READY) {
+    strcpy(zigbee_last, line);
+    ++zigbee_lines;
+    zigbee_rx_ms = HAL_GetTick();
+  } else if (received == LINE_INVALID) {
+    ++zigbee_bad_lines;
+  }
+
+  Lidar_Process(HAL_GetTick());
+  CheckEmergency();
+  MPU6050_Process(HAL_GetTick());
+  CheckEmergency();
+  (void)HAL_IWDG_Refresh(&hiwdg);
+}
+
+void RobotApp_FaultOutputs(void)
+{
+  /* This also works if clock or peripheral initialization failed. */
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  const uint16_t a = MX1919_RIGHT_IN1_IN3_Pin | MX1919_RIGHT_IN2_IN4_Pin | ARM_P3_SIG_Pin | ARM_P4_SIG_Pin;
+  const uint16_t b = MX1919_LEFT_IN1_IN3_Pin | MX1919_LEFT_IN2_IN4_Pin | ARM_P6_SIG_Pin;
+  const uint16_t c = ARM_P1_SIG_Pin | ARM_P2_SIG_Pin | ARM_P5_SIG_Pin;
+  GPIOA->BSRR = (uint32_t)a << 16U;
+  GPIOB->BSRR = (uint32_t)b << 16U;
+  GPIOC->BSRR = (uint32_t)c << 16U;
+  GPIO_InitTypeDef gpio = {.Mode = GPIO_MODE_OUTPUT_PP, .Pull = GPIO_PULLDOWN, .Speed = GPIO_SPEED_FREQ_LOW};
+  gpio.Pin = a;
+  HAL_GPIO_Init(GPIOA, &gpio);
+  gpio.Pin = b;
+  HAL_GPIO_Init(GPIOB, &gpio);
+  gpio.Pin = c;
+  HAL_GPIO_Init(GPIOC, &gpio);
+}

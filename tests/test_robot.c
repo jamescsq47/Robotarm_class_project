@@ -1,0 +1,292 @@
+#undef NDEBUG
+#include "robot_app.h"
+#include "arm.h"
+#include "arm_pwm.h"
+#include "i2c.h"
+#include "iwdg.h"
+#include "mx1919.h"
+#include "tim.h"
+#include "usart.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint32_t tick, watchdog_refreshes;
+static TIM_TypeDef right = {.ARR = 999}, left = {.ARR = 999};
+TIM_HandleTypeDef htim2 = {&right}, htim3 = {&left};
+GPIO_TypeDef mock_ports[3];
+static DMA_HandleTypeDef dma;
+UART_HandleTypeDef huart2, huart3, huart4 = {.hdmarx = &dma}, huart5;
+I2C_HandleTypeDef hi2c1;
+IWDG_HandleTypeDef hiwdg;
+
+static bool imu_present, servo_signal, pc_tx_busy;
+static uint8_t last_lidar_command;
+static uint8_t *lidar_rx;
+static uint16_t lidar_len;
+static uint16_t pulses[SERVO_COUNT];
+static char pc[5500], pi[5500], zigbee[5500];
+
+uint32_t HAL_GetTick(void) { return tick; }
+void Error_Handler(void) { abort(); }
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *config) { (void)port; (void)config; }
+HAL_StatusTypeDef HAL_IWDG_Refresh(IWDG_HandleTypeDef *watchdog) { (void)watchdog; ++watchdog_refreshes; return HAL_OK; }
+HAL_StatusTypeDef HAL_TIM_PWM_Start(TIM_HandleTypeDef *timer, uint32_t channel)
+{ (void)timer; (void)channel; return HAL_OK; }
+void ArmPwm_Set(const uint16_t values[SERVO_COUNT]) { memcpy(pulses, values, sizeof(pulses)); }
+void ArmPwm_Start(const uint16_t values[SERVO_COUNT]) { servo_signal = true; ArmPwm_Set(values); }
+void ArmPwm_Stop(void) { servo_signal = false; }
+
+HAL_StatusTypeDef HAL_UART_AbortReceive(UART_HandleTypeDef *uart)
+{ uart->rx = NULL; uart->ErrorCode = 0U; return HAL_OK; }
+
+HAL_StatusTypeDef HAL_UART_Receive_IT(UART_HandleTypeDef *uart, uint8_t *bytes, uint16_t length)
+{ assert(length == 1U); uart->rx = bytes; return HAL_OK; }
+
+HAL_StatusTypeDef HAL_UART_Transmit_IT(UART_HandleTypeDef *uart, uint8_t *bytes, uint16_t length)
+{
+  char *log = uart == &huart3 ? pc : (uart == &huart2 ? pi : zigbee);
+  size_t used = strlen(log);
+  assert(used + length < sizeof(pc));
+  memcpy(log + used, bytes, length);
+  log[used + length] = '\0';
+  if (!(uart == &huart3 && pc_tx_busy)) HAL_UART_TxCpltCallback(uart);
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Receive_DMA(UART_HandleTypeDef *uart, uint8_t *bytes, uint16_t length)
+{
+  assert(uart == &huart4);
+  lidar_rx = bytes;
+  lidar_len = length;
+  dma.remaining = length;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *uart, const uint8_t *bytes, uint16_t length, uint32_t ms)
+{
+  assert(uart == &huart4 && length == 2U && bytes[0] == 0xA5U && ms == 2U);
+  last_lidar_command = bytes[1];
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_I2C_Init(I2C_HandleTypeDef *bus) { (void)bus; return HAL_OK; }
+HAL_StatusTypeDef HAL_I2C_DeInit(I2C_HandleTypeDef *bus) { (void)bus; return HAL_OK; }
+HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *bus, uint16_t addr, uint16_t reg, uint16_t size,
+                                    uint8_t *data, uint16_t length, uint32_t timeout)
+{
+  (void)bus; (void)size;
+  assert(timeout == 4U);
+  if (!imu_present || addr != (0x69U << 1U)) return HAL_ERROR;
+  if (reg == 0x75U && length == 1U) {
+    data[0] = 0x68U;
+  } else {
+    assert(reg == 0x3BU && length == 14U);
+    memset(data, 0, length);
+    data[4] = 0x40U;
+    data[8] = 0xFFU;
+    data[9] = 0x7DU;
+  }
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_I2C_Mem_Write(I2C_HandleTypeDef *bus, uint16_t addr, uint16_t reg, uint16_t size,
+                                     uint8_t *data, uint16_t length, uint32_t timeout)
+{
+  (void)bus; (void)reg; (void)size; (void)data;
+  assert(length == 1U && addr == (0x69U << 1U) && timeout == 4U);
+  return imu_present ? HAL_OK : HAL_ERROR;
+}
+
+static void Feed(UART_HandleTypeDef *uart, const char *text)
+{
+  while (*text != '\0') {
+    assert(uart->rx != NULL);
+    *uart->rx = (uint8_t)*text++;
+    uart->rx = NULL;
+    HAL_UART_RxCpltCallback(uart);
+  }
+}
+
+static void DmaFeed(const uint8_t *data, size_t length)
+{
+  while (length-- != 0U) {
+    lidar_rx[lidar_len - dma.remaining] = *data++;
+    if (--dma.remaining == lidar_len / 2U) HAL_UART_RxHalfCpltCallback(&huart4);
+    if (dma.remaining == 0U) {
+      dma.remaining = lidar_len;
+      HAL_UART_RxCpltCallback(&huart4);
+    }
+  }
+}
+
+static void Step(uint32_t elapsed)
+{
+  tick += elapsed;
+  RobotApp_Process();
+  assert(right.CCR[0] == 0U || right.CCR[1] == 0U);
+  assert(left.CCR[2] == 0U || left.CCR[3] == 0U);
+}
+
+static void Send(UART_HandleTypeDef *uart, const char *cmd)
+{
+  if (uart == &huart3) pc[0] = '\0';
+  if (uart == &huart2) pi[0] = '\0';
+  Feed(uart, cmd);
+  Step(0U);
+}
+
+static void TestMotionAndLinks(void)
+{
+  RobotApp_Init();
+  assert(strstr(pc, "READY CAR_ARM") && !servo_signal && right.CCR[0] == 0U && left.CCR[2] == 0U);
+  Send(&huart3, "arm move 10 20 30 40 50 60 2000\r\n");
+  assert(strstr(pc, "ERR ARM_DISABLED"));
+  Send(&huart3, "arm enable\r\n");
+  assert(strstr(pc, "OK ARM") && servo_signal && pulses[0] == 500U);
+  Send(&huart3, "arm move 0 90 0 0 0 180 100\r\n");
+  assert(Arm_IsBusy());
+  Send(&huart2, "car 40 40 400\n");
+  assert(strstr(pi, "OK CAR") && !strstr(pc, "OK CAR"));
+  Step(20U);
+  assert(pulses[1] == 625U && pulses[5] == 750U);
+  assert(left.CCR[2] != 0U && right.CCR[0] != 0U);
+  Send(&huart3, "car 81 40\r");
+  assert(strstr(pc, "ERR RANGE") && MX1919_GetTarget(0U) == 40);
+  Send(&huart3, "car 10 10 60000000000000000000000000\r");
+  assert(strstr(pc, "ERR RANGE"));
+  Send(&huart3, "arm pick\r");
+  assert(strstr(pc, "ERR ARM_BUSY"));
+  Step(380U);
+  assert(right.CCR[0] == 0U && left.CCR[2] == 0U && Arm_IsBusy());
+  Step(40U);
+  assert(!Arm_IsBusy() && pulses[5] == 2500U);
+  Send(&huart3, "arm pick\r");
+  assert(strstr(pc, "ERR ARM_NEEDS_ZERO"));
+
+  Send(&huart3, "arm reset\r");
+  Send(&huart2, "car 30 30 1000\n");
+  Step(20U);
+  pc_tx_busy = true;
+  Send(&huart3, "status\r");
+  Feed(&huart3, "car 80 80\r\n!");
+  Feed(&huart2, "car 40 40\n");
+  Step(20U);
+  assert(!Arm_IsBusy() && servo_signal && left.CCR[2] == 0U && right.CCR[0] == 0U);
+  uint16_t held = pulses[5];
+  pc_tx_busy = false;
+  HAL_UART_TxCpltCallback(&huart3);
+  Step(20U);
+  assert(strstr(pc, "OK STOP"));
+  Send(&huart3, "\r\nPiNg\r\n");
+  assert(strstr(pc, "OK PONG") && pulses[5] == held);
+
+  Send(&huart2, "car 10 10\r");
+  Feed(&huart5, "stop! Test from DL-20\r\n");
+  Step(20U);
+  assert(MX1919_GetTarget(0U) == 10);
+  Send(&huart2, "zigbee status\n");
+  assert(strstr(pi, "text=stop! Test from DL-20"));
+  Send(&huart3, "zigbee send Hello DL-20\r\n");
+  assert(strcmp(zigbee, "Hello DL-20\r\n") == 0 && strstr(pc, "OK ZIGBEE_QUEUED"));
+
+  Send(&huart2, "car 40");
+  assert(pi[0] == '\0');
+  Step(1000U);
+  assert(strstr(pi, "ERR RX_LINE") && !MX1919_GetTarget(0U));
+  Send(&huart2, " 40\r\n");
+  assert(!MX1919_GetTarget(0U));
+  Send(&huart3, "arm disable\r\n");
+  assert(!servo_signal);
+}
+
+static void TestPickAndDriveReversal(void)
+{
+  Send(&huart3, "arm enable\n");
+  Send(&huart3, "arm pick\n");
+  assert(strstr(pc, "OK ARM") && Arm_IsBusy());
+  for (unsigned i = 0U; i < 863U; ++i) Step(20U);
+  assert(!Arm_IsBusy() && pulses[0] == 2500U && pulses[5] == 500U);
+
+  Send(&huart2, "car 40 40 3000\n");
+  Step(20U);
+  assert(left.CCR[2] != 0U && right.CCR[0] != 0U);
+  Send(&huart2, "car -40 -40 3000\n");
+  Step(10U);
+  assert(left.CCR[2] == 0U && right.CCR[0] == 0U);
+  for (unsigned i = 0U; i < 49U; ++i) Step(10U);
+  assert(left.CCR[3] == 0U && right.CCR[1] == 0U);
+  Step(10U);
+  assert(left.CCR[3] != 0U && right.CCR[1] != 0U);
+
+  for (unsigned i = 0U; i < 1060U; ++i) Feed(&huart2, "7");
+  Step(0U);
+  assert(strstr(pi, "ERR RX_LINE") && right.CCR[1] == 0U);
+  Feed(&huart2, "\n");
+  tick = UINT32_MAX - 40U;
+  Send(&huart2, "car -10 -10 100\r\n");
+  Step(50U);
+  assert(MX1919_GetTarget(1U) == -10);
+  Step(50U);
+  assert(!MX1919_GetTarget(1U));
+}
+
+static void TestSensors(void)
+{
+  Send(&huart3, "imu\n");
+  assert(strstr(pc, "ERR IMU_UNAVAILABLE"));
+  imu_present = true;
+  Step(2001U);
+  for (unsigned i = 0U; i < 22U; ++i) Step(10U);
+  Send(&huart2, "imu\r\n");
+  assert(strstr(pi, "addr=0x69") && strstr(pi, "accel_mg=0,0,1000 gyro_mdps=-1000,0,0"));
+  imu_present = false;
+  Step(50U);
+  Send(&huart2, "imu\n");
+  assert(strstr(pi, "ERR IMU_UNAVAILABLE"));
+
+  Send(&huart3, "lidar start\r");
+  assert(last_lidar_command == 0x25U);
+  Step(150U);
+  assert(last_lidar_command == 0x50U);
+  const uint8_t info[27] = {0xA5U, 0x5AU, 20U, 0U, 0U, 0U, 0x04U};
+  DmaFeed(info, 3U);
+  Step(1U);
+  DmaFeed(info + 3U, sizeof(info) - 3U);
+  Step(1U);
+  assert(last_lidar_command == 0x52U);
+  const uint8_t health[] = {0xA5U, 0x5AU, 3U, 0U, 0U, 0U, 0x06U, 0U, 0U, 0U};
+  DmaFeed(health, sizeof(health));
+  Step(1U);
+  assert(last_lidar_command == 0x20U);
+  const uint8_t scan[] = {0xA5U, 0x5AU, 5U, 0U, 0U, 0x40U, 0x81U,
+                         0x45U, 1U, 0U, 0xA0U, 0x0FU,
+                         0x46U, 1U, 5U, 0xD0U, 0x07U,
+                         0x45U, 1U, 0U, 0xA0U, 0x0FU};
+  DmaFeed(scan, sizeof(scan));
+  Step(1U);
+  Send(&huart2, "lidar status\n");
+  assert(strstr(pi, "state=scanning") && strstr(pi, "min_mm=500"));
+  Send(&huart2, "lidar frame\n");
+  for (unsigned i = 0U; i < 14U; ++i) Step(1U);
+  assert(strstr(pi, "FRAME_BEGIN 1 360 ") && strstr(pi, "FRAME_DATA 1 0 1000 ") &&
+         strstr(pi, "FRAME_DATA 1 330 ") && strstr(pi, "FRAME_END 1"));
+  Step(1001U);
+  Send(&huart2, "lidar frame\n");
+  assert(strstr(pi, "ERR FRAME_UNAVAILABLE"));
+  Send(&huart3, "lidar stop\n");
+  assert(last_lidar_command == 0x25U);
+  Send(&huart3, "lidar status\n");
+  assert(strstr(pc, "state=stopped"));
+}
+
+int main(void)
+{
+  TestMotionAndLinks();
+  TestPickAndDriveReversal();
+  TestSensors();
+  assert(watchdog_refreshes > 800U);
+  puts("robot integration checks passed");
+  return 0;
+}

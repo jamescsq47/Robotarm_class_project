@@ -1,23 +1,45 @@
 cmake_minimum_required(VERSION 3.22)
-set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/cmake/gcc-arm-none-eabi.cmake" CACHE FILEPATH "")
-project(robotarm C ASM)
+
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/cmake/gcc-arm-none-eabi.cmake")
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug)
+endif()
+
 set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-file(GLOB HAL_SOURCES CONFIGURE_DEPENDS Drivers/STM32F4xx_HAL_Driver/Src/*.c)
-add_executable(robotarm Core/Src/main.c Core/Src/runtime.c Core/Src/tim.c Core/Src/servo.c Core/Src/servo_motion.c Core/Src/robotarm_actions.c Core/Src/system_stm32f4xx.c startup_stm32f407xx.s ${HAL_SOURCES})
-set_target_properties(robotarm PROPERTIES SUFFIX ".elf")
-target_include_directories(robotarm PRIVATE Core/Inc Drivers/STM32F4xx_HAL_Driver/Inc Drivers/CMSIS/Include Drivers/CMSIS/Device/ST/STM32F4xx/Include)
-target_compile_definitions(robotarm PRIVATE USE_HAL_DRIVER STM32F407xx)
-target_compile_options(robotarm PRIVATE -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Wall -Wextra -ffunction-sections -fdata-sections -Og -g3)
-target_link_options(robotarm PRIVATE -mcpu=cortex-m4 -mthumb -mfloat-abi=soft "-T${CMAKE_SOURCE_DIR}/STM32F407ZGTX_FLASH.ld" -nostdlib -Wl,--build-id=none -Wl,--gc-sections -Wl,-Map=robotarm.map)
-add_custom_command(TARGET robotarm POST_BUILD
-  COMMAND ${CMAKE_COMMAND} "-DREADELF=${CMAKE_READELF}" "-DELF=$<TARGET_FILE:robotarm>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-thumb.cmake"
-  COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:robotarm> ${CMAKE_CURRENT_BINARY_DIR}/robotarm.hex
-  COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:robotarm> ${CMAKE_CURRENT_BINARY_DIR}/robotarm.bin
-  COMMAND ${CMAKE_SIZE} $<TARGET_FILE:robotarm>
-  VERBATIM)
+project(car_and_arm LANGUAGES C ASM)
 
-target_link_libraries(robotarm PRIVATE gcc)
+add_executable(${PROJECT_NAME})
+set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".elf")
+add_subdirectory(cmake/stm32cubemx)
+target_link_libraries(${PROJECT_NAME} PRIVATE stm32cubemx)
+target_include_directories(${PROJECT_NAME} PRIVATE App/Inc)
+target_sources(${PROJECT_NAME} PRIVATE
+    App/Src/arm.c
+    App/Src/arm_pwm.c
+    App/Src/command.c
+    App/Src/lidar_link.c
+    App/Src/mpu6050.c
+    App/Src/mx1919.c
+    App/Src/robot_app.c
+    App/Src/rplidar_protocol.c
+    App/Src/serial_link.c
+    Core/Src/servo_motion.c
+)
 
+set(linker_script "${CMAKE_CURRENT_SOURCE_DIR}/STM32F407ZGTx_FLASH.ld")
+set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY LINK_DEPENDS "${linker_script}")
+target_link_options(${PROJECT_NAME} PRIVATE
+    "-T${linker_script}"
+    "-Wl,-Map=${PROJECT_NAME}.map,--gc-sections,--print-memory-usage"
+)
 
-
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" "-DREADELF=${CMAKE_READELF}" "-DELF=$<TARGET_FILE:${PROJECT_NAME}>" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-thumb.cmake"
+    COMMAND "${CMAKE_OBJCOPY}" -O ihex "$<TARGET_FILE:${PROJECT_NAME}>" "${PROJECT_NAME}.hex"
+    COMMAND "${CMAKE_OBJCOPY}" -O binary "$<TARGET_FILE:${PROJECT_NAME}>" "${PROJECT_NAME}.bin"
+    VERBATIM
+)

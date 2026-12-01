@@ -19,3 +19,16 @@ int Servo_PoseToPulse(const int16_t pose[SERVO_COUNT], uint16_t pulse[SERVO_COUN
     pulse[i]=(uint16_t)(500U+((uint32_t)pose[i]*2000U+90U)/180U);
   return 1;
 }
+
+/* Ramp the speed over the first and last fifth of each move.
+ * The constant-speed section peaks at 1.25 times the mean speed. */
+float Servo_MoveProgress(uint32_t step, uint32_t steps)
+{
+  float t = (float)step / (float)steps;
+  if (t < 0.2f) return 3.125f * t * t;
+  if (t > 0.8f) {
+    float remaining = 1.0f - t;
+    return 1.0f - 3.125f * remaining * remaining;
+  }
+  return 1.25f * t - 0.125f;
+}
