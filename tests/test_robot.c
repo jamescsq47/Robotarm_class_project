@@ -206,8 +206,36 @@ static void TestPickAndDriveReversal(void)
   Send(&huart3, "arm enable\n");
   Send(&huart3, "arm pick\n");
   assert(strstr(pc, "OK ARM") && Arm_IsBusy());
-  for (unsigned i = 0U; i < 863U; ++i) Step(20U);
-  assert(!Arm_IsBusy() && pulses[0] == 2500U && pulses[5] == 500U);
+  const ArmStage expected[] = {
+    {{0,0,30,15,0,0},2000U,0U},
+    {{0,135,30,15,0,0},5000U,500U},
+    {{0,135,30,15,0,90},2000U,500U},
+    {{0,60,0,0,0,90},3000U,0U},
+    {{0,60,0,0,0,0},1000U,0U},
+    {{0,0,0,0,0,0},3000U,0U}
+  };
+  uint32_t began = tick;
+  for (unsigned stage = 0; stage < sizeof(expected) / sizeof(expected[0]); ++stage) {
+    uint16_t from[SERVO_COUNT], end[SERVO_COUNT];
+    memcpy(from, pulses, sizeof(from));
+    assert(Servo_PoseToPulse(expected[stage].pose, end));
+    for (uint32_t ms = 20U; ms <= expected[stage].move_ms; ms += 20U) {
+      Step(20U);
+      assert(Arm_IsBusy() && pulses[0] == 500U && pulses[4] == 500U);
+      if (ms == expected[stage].move_ms / 5U) {
+        /* At 20% of the time the eased trajectory covers 1/8 of the travel. */
+        for (unsigned axis = 0; axis < SERVO_COUNT; ++axis)
+          assert(abs(8 * ((int)pulses[axis] - from[axis]) - ((int)end[axis] - from[axis])) <= 4);
+      }
+    }
+    assert(memcmp(pulses, end, sizeof(end)) == 0);
+    for (uint32_t ms = 0; ms < 40U + expected[stage].hold_ms; ms += 20U) {
+      assert(Arm_IsBusy());
+      Step(20U);
+      assert(memcmp(pulses, end, sizeof(end)) == 0);
+    }
+  }
+  assert(!Arm_IsBusy() && servo_signal && tick - began == 17240U);
 
   Send(&huart2, "car 40 40 3000\n");
   Step(20U);
