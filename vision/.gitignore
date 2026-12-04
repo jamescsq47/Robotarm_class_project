@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+packages/
+*.onnx
+*.whl
+red-box-check.jpg
+树莓派/owlvit/controller-*.jpg
+树莓派/yoloworld/controller-text.npy

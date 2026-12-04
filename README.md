@@ -125,3 +125,7 @@ ctest --test-dir build/host-tests --output-on-failure
 - `robotarm.ioc` 供 CubeMX 查看配置；重新生成时需保留自定义 `tim.c` 和 `TIM2_IRQHandler`，检查 CMake 集成。
 
 HAL/CMSIS 依赖已附带，保留各自许可证：[HAL](Drivers/STM32F4xx_HAL_Driver/LICENSE.md)、[CMSIS Core](Drivers/CMSIS/LICENSE.txt)、[CMSIS Device F4](Drivers/CMSIS/Device/ST/STM32F4xx/LICENSE.md)。
+
+## 树莓派视觉模块
+
+红盒跟踪、试验日志和环境搭建步骤见[视觉模块说明](vision/README.md)。树莓派当前输出逐帧定位 JSON，和 F407 的串口收发及整车控制待联调。
