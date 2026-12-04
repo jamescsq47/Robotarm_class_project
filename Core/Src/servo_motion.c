@@ -3,12 +3,11 @@
 /* Absolute 0..180 servo mapping: 500..2500 us. No zero offsets applied. */
 const int16_t servo_zero_pose[SERVO_COUNT]={0,0,0,0,0,0};
 const ArmStage pick_above_stages[PICK_ABOVE_STAGE_COUNT]={
-  {{0,0,30,15,0,0},2000U,0U},
-  {{0,135,30,15,0,0},5000U,500U},
-  {{0,135,30,15,0,90},2000U,500U},
-  {{0,60,0,0,0,90},3000U,0U},
-  {{0,60,0,0,0,0},1000U,0U},
-  {{0,0,0,0,0,0},3000U,0U}
+  {{0,90,80,0,0,0},2000U,0U},
+  {{0,170,80,0,0,0},3000U,500U},
+  {{0,170,80,0,0,90},2000U,500U},
+  {{0,170,80,0,0,90},3000U,0U},
+  {{0,0,0,0,0,80},2000U,0U}
 };
 int Servo_PoseToPulse(const int16_t pose[SERVO_COUNT], uint16_t pulse[SERVO_COUNT])
 {

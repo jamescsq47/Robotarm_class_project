@@ -348,8 +348,8 @@ void RobotApp_FaultOutputs(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
   const uint16_t a = MX1919_RIGHT_IN1_IN3_Pin | MX1919_RIGHT_IN2_IN4_Pin | ARM_P3_SIG_Pin | ARM_P4_SIG_Pin;
-  const uint16_t b = MX1919_LEFT_IN1_IN3_Pin | MX1919_LEFT_IN2_IN4_Pin | ARM_P6_SIG_Pin;
-  const uint16_t c = ARM_P1_SIG_Pin | ARM_P2_SIG_Pin | ARM_P5_SIG_Pin;
+  const uint16_t b = MX1919_LEFT_IN1_IN3_Pin | MX1919_LEFT_IN2_IN4_Pin;
+  const uint16_t c = ARM_P1_SIG_Pin | ARM_P2_SIG_Pin | ARM_P5_SIG_Pin | ARM_P6_SIG_Pin;
   GPIOA->BSRR = (uint32_t)a << 16U;
   GPIOB->BSRR = (uint32_t)b << 16U;
   GPIOC->BSRR = (uint32_t)c << 16U;

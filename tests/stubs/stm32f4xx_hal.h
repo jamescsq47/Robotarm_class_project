@@ -20,8 +20,7 @@ typedef struct { uint32_t Pin, Mode, Pull, Speed; } GPIO_InitTypeDef;
 enum {TIM_CHANNEL_1 = 0, TIM_CHANNEL_2 = 4, TIM_CHANNEL_3 = 8, TIM_CHANNEL_4 = 12, TIM_EGR_UG = 1};
 enum {TIM_SR_UIF = 1, TIM_SR_CC1IF = 2, TIM_DIER_UIE = 1, TIM_DIER_CC1IE = 2, TIM_CR1_CEN = 1};
 enum {TIM_CCER_CC3E = 1U << 8U};
-extern TIM_TypeDef timer4, timer5;
-#define TIM4 (&timer4)
+extern TIM_TypeDef timer5;
 #define TIM5 (&timer5)
 
 #define __HAL_TIM_SET_COMPARE(timer, channel, compare) ((timer)->Instance->CCR[(channel) / 4U] = (compare))

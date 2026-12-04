@@ -103,7 +103,6 @@ int main(void)
   MX_UART4_Init();
   MX_UART5_Init();
   MX_IWDG_Init();
-  MX_TIM4_Init();
   /* USER CODE BEGIN 2 */
   RobotApp_Init();
   /* USER CODE END 2 */

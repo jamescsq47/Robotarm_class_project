@@ -103,8 +103,8 @@ void Error_Handler(void);
 #define MPU6050_SCL_GPIO_Port GPIOB
 #define MPU6050_SDA_Pin GPIO_PIN_7
 #define MPU6050_SDA_GPIO_Port GPIOB
-#define ARM_P6_SIG_Pin GPIO_PIN_8
-#define ARM_P6_SIG_GPIO_Port GPIOB
+#define ARM_P6_SIG_Pin GPIO_PIN_1
+#define ARM_P6_SIG_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 
