@@ -152,7 +152,7 @@ static void TestMotionAndLinks(void)
   Step(20U);
   assert(pulses[1] == 625U && pulses[5] == 750U);
   assert(left.CCR[2] != 0U && right.CCR[0] != 0U);
-  Send(&huart3, "car 81 40\r");
+  Send(&huart3, "car 101 40\r");
   assert(strstr(pc, "ERR RANGE") && MX1919_GetTarget(0U) == 40);
   Send(&huart3, "car 10 10 60000000000000000000000000\r");
   assert(strstr(pc, "ERR RANGE"));
@@ -309,11 +309,31 @@ static void TestSensors(void)
   assert(strstr(pc, "state=stopped"));
 }
 
+static void TestFullDuty(void)
+{
+  Send(&huart3, "car 100 100 2000\r\n");
+  assert(strstr(pc, "OK CAR") && MX1919_GetTarget(0U) == 100 && MX1919_GetTarget(1U) == 100);
+
+  for (unsigned i = 0U; i < 99U; ++i) Step(10U);
+  assert(left.CCR[2] == 990U && right.CCR[0] == 990U);
+  Step(10U);
+  assert(left.CCR[2] == left.ARR + 1U && right.CCR[0] == right.ARR + 1U);
+  assert(left.CCR[3] == 0U && right.CCR[1] == 0U);
+
+  Send(&huart3, "car 100 -101 2000\r\n");
+  assert(strstr(pc, "ERR RANGE") && MX1919_GetTarget(1U) == 100);
+  Step(999U);
+  assert(left.CCR[2] == left.ARR + 1U && right.CCR[0] == right.ARR + 1U);
+  Step(1U);
+  assert(left.CCR[2] == 0U && right.CCR[0] == 0U);
+}
+
 int main(void)
 {
   TestMotionAndLinks();
   TestPickAndDriveReversal();
   TestSensors();
+  TestFullDuty();
   assert(watchdog_refreshes > 800U);
   puts("robot integration checks passed");
   return 0;
