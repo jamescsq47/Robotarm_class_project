@@ -124,7 +124,9 @@ static void DmaFeed(const uint8_t *data, size_t length)
 static void Step(uint32_t elapsed)
 {
   tick += elapsed;
+  uint32_t before = watchdog_refreshes;
   RobotApp_Process();
+  assert(watchdog_refreshes == before + 1U);
   assert(right.CCR[0] == 0U || right.CCR[1] == 0U);
   assert(left.CCR[2] == 0U || left.CCR[3] == 0U);
 }
@@ -207,12 +209,11 @@ static void TestPickAndDriveReversal(void)
   Send(&huart3, "arm pick\n");
   assert(strstr(pc, "OK ARM") && Arm_IsBusy());
   const ArmStage expected[] = {
-    {{0,0,30,15,0,0},2000U,0U},
-    {{0,135,30,15,0,0},5000U,500U},
-    {{0,135,30,15,0,90},2000U,500U},
-    {{0,60,0,0,0,90},3000U,0U},
-    {{0,60,0,0,0,0},1000U,0U},
-    {{0,0,0,0,0,0},3000U,0U}
+    {{0,90,80,0,0,0},2000U,0U},
+    {{0,170,80,0,0,0},3000U,500U},
+    {{0,170,80,0,0,90},2000U,500U},
+    {{0,170,80,0,0,90},3000U,0U},
+    {{0,0,0,0,0,80},2000U,0U}
   };
   uint32_t began = tick;
   for (unsigned stage = 0; stage < sizeof(expected) / sizeof(expected[0]); ++stage) {
@@ -222,6 +223,7 @@ static void TestPickAndDriveReversal(void)
     for (uint32_t ms = 20U; ms <= expected[stage].move_ms; ms += 20U) {
       Step(20U);
       assert(Arm_IsBusy() && pulses[0] == 500U && pulses[4] == 500U);
+      if (stage == 3U) assert(memcmp(pulses, end, sizeof(end)) == 0);
       if (ms == expected[stage].move_ms / 5U) {
         /* At 20% of the time the eased trajectory covers 1/8 of the travel. */
         for (unsigned axis = 0; axis < SERVO_COUNT; ++axis)
@@ -235,7 +237,7 @@ static void TestPickAndDriveReversal(void)
       assert(memcmp(pulses, end, sizeof(end)) == 0);
     }
   }
-  assert(!Arm_IsBusy() && servo_signal && tick - began == 17240U);
+  assert(!Arm_IsBusy() && servo_signal && tick - began == 13200U);
 
   Send(&huart2, "car 40 40 3000\n");
   Step(20U);
@@ -334,7 +336,6 @@ int main(void)
   TestPickAndDriveReversal();
   TestSensors();
   TestFullDuty();
-  assert(watchdog_refreshes > 800U);
   puts("robot integration checks passed");
   return 0;
 }
