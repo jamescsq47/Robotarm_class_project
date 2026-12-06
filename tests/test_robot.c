@@ -210,8 +210,8 @@ static void TestPickAndDriveReversal(void)
   assert(strstr(pc, "OK ARM") && Arm_IsBusy());
   const ArmStage expected[] = {
     {{0,90,80,0,0,0},2000U,0U},
-    {{0,170,80,0,0,0},3000U,500U},
-    {{0,170,80,0,0,90},2000U,500U},
+    {{0,155,80,0,0,0},3000U,500U},
+    {{0,155,80,0,0,90},2000U,500U},
     {{0,90,80,0,0,90},3000U,0U},
     {{0,0,0,0,0,80},2000U,0U}
   };
