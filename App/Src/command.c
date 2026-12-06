@@ -89,6 +89,7 @@ Command Command_Parse(char *line)
   static const struct {const char *word; const char *subword; CommandKind kind;} fixed[] = {
     {"help", "", CMD_HELP}, {"ping", "", CMD_PING}, {"status", "", CMD_STATUS},
     {"stop", "", CMD_STOP}, {"imu", "", CMD_IMU}, {"arm", "enable", CMD_ARM_ENABLE},
+    {"avoid", "stop", CMD_AVOID_STOP}, {"avoid", "status", CMD_AVOID_STATUS},
     {"arm", "disable", CMD_ARM_DISABLE}, {"arm", "reset", CMD_ARM_RESET},
     {"arm", "pick", CMD_ARM_PICK}, {"arm", "stop", CMD_ARM_STOP}, {"arm", "status", CMD_ARM_STATUS},
     {"lidar", "start", CMD_LIDAR_START}, {"lidar", "stop", CMD_LIDAR_STOP},
@@ -100,6 +101,14 @@ Command Command_Parse(char *line)
   if (*first == '\0') return (Command){.kind = CMD_EMPTY};
   if (Equal(first, "car") || Equal(first, "m")) return ParseCar(line);
   char *second = Word(&line);
+  if (Equal(first, "avoid") && Equal(second, "start")) {
+    char *heading = Word(&line);
+    int32_t degrees = 0;
+    if (*heading != '\0' && !Number(heading, -90, 90, &degrees))
+      return (Command){.kind = CMD_RANGE};
+    if (*SkipSpace(line) != '\0') return (Command){.kind = CMD_INVALID};
+    return (Command){.kind = CMD_AVOID_START, .values = {(int16_t)degrees}};
+  }
   if (Equal(first, "arm") && Equal(second, "move")) return ParseMove(line);
   const char *rest = SkipSpace(line);
   if (Equal(first, "zigbee") && Equal(second, "send") && *rest != '\0') {

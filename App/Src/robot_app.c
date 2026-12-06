@@ -1,5 +1,6 @@
 #include "robot_app.h"
 #include "arm.h"
+#include "avoid.h"
 #include "command.h"
 #include "i2c.h"
 #include "iwdg.h"
@@ -29,7 +30,8 @@ static char zigbee_last[SERIAL_LINE_SIZE];
 static void CarStop(void)
 {
   car_active = false;
-  MX1919_Stop();
+  if (Avoid_IsActive()) Avoid_Stop();
+  else MX1919_Stop();
 }
 
 static void StopMotion(void)
@@ -71,6 +73,17 @@ static void ArmStatus(SerialLink link)
   Arm_GetPose(pose);
   (void)snprintf(text, sizeof(text), "DATA ARM state=%s deg=%d,%d,%d,%d,%d,%d\r\n",
                  Arm_IsBusy() ? "moving" : "hold", pose[0], pose[1], pose[2], pose[3], pose[4], pose[5]);
+  (void)Serial_Send(link, text);
+}
+
+static void AvoidStatusReply(SerialLink link)
+{
+  char text[128];
+  AvoidStatus status = Avoid_GetStatus();
+  (void)snprintf(text, sizeof(text),
+                 "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu\r\n",
+                 status.state, (long)status.heading_deg, (long)status.target_deg,
+                 (unsigned long)status.distance_mm);
   (void)Serial_Send(link, text);
 }
 
@@ -181,6 +194,7 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
     case CMD_HELP:
       (void)Serial_Send(link, "OK HELP\r\nping | status | stop | !\r\n"
         "car LEFT RIGHT [MS] | car stop\r\n"
+        "avoid start [DEG] | avoid status | avoid stop\r\n"
         "arm enable | disable | status | stop | reset | pick\r\n"
         "arm move P1 P2 P3 P4 P5 P6 MS\r\n"
         "imu | lidar start | lidar stop | lidar status | lidar frame\r\n"
@@ -197,6 +211,7 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
       (void)Serial_Send(link, "OK STOP\r\n");
       break;
     case CMD_CAR:
+      Avoid_Stop();
       if (cmd->values[0] == 0 && cmd->values[1] == 0) {
         CarStop();
       } else {
@@ -210,6 +225,21 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
     case CMD_CAR_STOP:
       CarStop();
       (void)Serial_Send(link, "OK CAR_STOP\r\n");
+      break;
+    case CMD_AVOID_START:
+      if (car_active || Avoid_IsActive()) {
+        (void)Serial_Send(link, "ERR CAR_BUSY\r\n");
+      } else {
+        Avoid_Start(cmd->values[0], now);
+        (void)Serial_Send(link, "OK AVOID_START\r\n");
+      }
+      break;
+    case CMD_AVOID_STOP:
+      Avoid_Stop();
+      (void)Serial_Send(link, "OK AVOID_STOP\r\n");
+      break;
+    case CMD_AVOID_STATUS:
+      AvoidStatusReply(link);
       break;
     case CMD_ARM_ENABLE:
       Arm_Enable();
@@ -240,6 +270,7 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
       break;
     case CMD_LIDAR_START:
     case CMD_LIDAR_STOP:
+      if (cmd->kind == CMD_LIDAR_STOP) Avoid_Stop();
       Lidar_Request(cmd->kind == CMD_LIDAR_START);
       (void)Serial_Send(link, "OK LIDAR_QUEUED\r\n");
       break;
@@ -307,6 +338,7 @@ void RobotApp_Init(void)
   uint32_t now = HAL_GetTick();
   Lidar_Init(now);
   MPU6050_Begin(&hi2c1, now);
+  Avoid_Init();
   (void)Serial_Send(LINK_PC, "READY CAR_ARM F407 protocol=1\r\n");
 }
 
@@ -337,6 +369,8 @@ void RobotApp_Process(void)
   Lidar_Process(HAL_GetTick());
   CheckEmergency();
   MPU6050_Process(HAL_GetTick());
+  CheckEmergency();
+  Avoid_Process(HAL_GetTick());
   CheckEmergency();
   (void)HAL_IWDG_Refresh(&hiwdg);
 }

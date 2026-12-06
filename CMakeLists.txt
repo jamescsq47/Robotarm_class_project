@@ -15,11 +15,12 @@ project(car_and_arm LANGUAGES C ASM)
 add_executable(${PROJECT_NAME})
 set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".elf")
 add_subdirectory(cmake/stm32cubemx)
-target_link_libraries(${PROJECT_NAME} PRIVATE stm32cubemx)
+target_link_libraries(${PROJECT_NAME} PRIVATE stm32cubemx m)
 target_include_directories(${PROJECT_NAME} PRIVATE App/Inc)
 target_sources(${PROJECT_NAME} PRIVATE
     App/Src/arm.c
     App/Src/arm_pwm.c
+    App/Src/avoid.c
     App/Src/command.c
     App/Src/lidar_link.c
     App/Src/mpu6050.c

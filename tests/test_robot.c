@@ -316,6 +316,16 @@ int main(void)
   TestMotionAndLinks();
   TestPickAndDriveReversal();
   TestSensors();
+  Send(&huart2, "avoid start 91\n");
+  assert(strstr(pi, "ERR RANGE"));
+  Send(&huart2, "avoid start -25\n");
+  assert(strstr(pi, "OK AVOID_START"));
+  Send(&huart2, "avoid status\n");
+  assert(strstr(pi, "state=calibrating") && strstr(pi, "target_deg=-25"));
+  Send(&huart3, "!\n");
+  assert(strstr(pc, "OK STOP"));
+  Send(&huart2, "avoid status\n");
+  assert(strstr(pi, "state=idle"));
   puts("robot integration checks passed");
   return 0;
 }
