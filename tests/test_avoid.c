@@ -167,6 +167,39 @@ static void CheckStopBeforeWall(void)
   assert(fabsf(x - 2.0f) < .15f && left == 0 && right == 0);
 }
 
+static void CheckMovingAwayStops(void)
+{
+  Start(0, 2000);
+  for (unsigned i = 0; i < 100U; ++i) {
+    /* Mock a chassis that turns away and keeps moving despite commands. */
+    imu.gyro_z = i < 20U ? 131 + 180 * 131 : 131;
+    imu.accel_x = i >= 21U && i < 26U ? 120 + 1002 : 120;
+    now += 50U;
+    imu_time = now;
+    PublishScan();
+    Avoid_Process(now);
+    if (i < 99U) assert(Avoid_IsActive());
+  }
+  AvoidStatus status = Avoid_GetStatus();
+  assert(status.distance_mm >= 450U && status.remaining_mm > 2400U);
+  assert(strcmp(status.state, "no_progress") == 0 && left == 0 && right == 0);
+}
+
+static void CheckDetourGraceExpires(void)
+{
+  Start(0, 2000);
+  scan.distance_mm[0] = 800U; /* Straight preview is blocked, both arcs fit. */
+  for (unsigned i = 0; i < 200U; ++i) {
+    now += 50U;
+    imu_time = now;
+    PublishScan();
+    Avoid_Process(now);
+    if (i < 199U) assert(Avoid_IsActive() && left != right);
+  }
+  assert(strcmp(Avoid_GetStatus().state, "no_progress") == 0);
+  assert(left == 0 && right == 0);
+}
+
 int main(void)
 {
   Avoid_Init();
@@ -216,6 +249,8 @@ int main(void)
   CheckBoxBypass(false);
   CheckBoxBypass(true);
   CheckStopBeforeWall();
+  CheckMovingAwayStops();
+  CheckDetourGraceExpires();
   Start(0, 2000);
   for (unsigned i = 0; i < 100U; ++i) {
     now += 50U;

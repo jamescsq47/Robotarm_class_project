@@ -25,7 +25,9 @@
 #define ARRIVAL_RADIUS_M 0.12f
 #define MIN_STRAIGHT_PREVIEW_MM 150.0f
 #define PROGRESS_PERIOD_MS 5000U
+#define DETOUR_GRACE_MS 5000U
 #define MIN_PROGRESS_M 0.025f
+#define GOAL_STRAIGHT_DEG 7.0f
 #define MAX_DETOUR_M 3.0f
 
 typedef enum {
@@ -49,7 +51,8 @@ static float heading, target_heading, speed, distance;
 static float previous_ax, previous_yaw_rate;
 static bool has_goal;
 static int16_t goal_x_mm, goal_y_mm;
-static float x_m, y_m, remaining, travel_limit, progress_distance;
+static float x_m, y_m, remaining, travel_limit, progress_remaining;
+static bool detour_grace;
 static uint32_t progress_ms;
 
 static uint16_t RayLimit(float px, float py, float dx, float dy)
@@ -149,6 +152,19 @@ static bool ChoosePath(const RpScan *scan, Path *chosen)
   bool found = false;
   uint16_t straight_space;
   bool straight_clear = PathClear(STRAIGHT, scan, &straight_space);
+  if (has_goal) {
+    if (!straight_clear) {
+      detour_grace = true;
+    } else {
+      /* Once the forward corridor opens, rejoin the goal bearing as soon
+       * as the corresponding turn is clear. Then finish driving straight. */
+      Path toward_goal = error > 0.0f ? LEFT : RIGHT;
+      uint16_t space;
+      *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && PathClear(toward_goal, scan, &space)
+                ? toward_goal : STRAIGHT;
+      return true;
+    }
+  }
   if (!straight_clear && previous_path != STRAIGHT) {
     uint16_t space;
     if (PathClear(previous_path, scan, &space)) {
@@ -197,6 +213,7 @@ static void Begin(uint32_t now)
   previous_ax = previous_yaw_rate = 0.0f;
   has_sample = false;
   previous_path = STRAIGHT;
+  detour_grace = false;
   if (Lidar_FreshScan(now) == NULL) Lidar_Request(true);
 }
 
@@ -263,10 +280,14 @@ static bool CheckGoal(uint32_t now)
   } else if (distance > travel_limit ||
              (remaining < 0.35f && fabsf(Wrap(target_heading - heading)) > 90.0f * RAD_PER_DEG)) {
     Halt(GOAL_MISSED);
-  } else if (now - progress_ms >= PROGRESS_PERIOD_MS) {
-    if (distance - progress_distance < MIN_PROGRESS_M) Halt(NO_PROGRESS);
-    progress_distance = distance;
+  } else if (progress_remaining - remaining >= MIN_PROGRESS_M) {
+    /* Keep the best accepted checkpoint. Retreating and coming back to
+     * the same range does not count as new progress. */
+    progress_remaining = remaining;
     progress_ms = now;
+    detour_grace = false;
+  } else if (now - progress_ms >= PROGRESS_PERIOD_MS + (detour_grace ? DETOUR_GRACE_MS : 0U)) {
+    Halt(NO_PROGRESS);
   }
   return Avoid_IsActive();
 }
@@ -332,7 +353,7 @@ void Avoid_Process(uint32_t now)
   }
   if (state != DRIVING) {
     progress_ms = now;
-    progress_distance = 0.0f;
+    progress_remaining = remaining;
   }
   MX1919_SetDuty(path == LEFT ? INNER_DUTY : STRAIGHT_DUTY,
                  path == RIGHT ? INNER_DUTY : STRAIGHT_DUTY);
