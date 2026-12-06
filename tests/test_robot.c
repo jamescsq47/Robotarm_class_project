@@ -326,6 +326,12 @@ int main(void)
   assert(strstr(pc, "OK STOP"));
   Send(&huart2, "avoid status\n");
   assert(strstr(pi, "state=idle"));
+  Send(&huart2, "avoid goto 2000 -250\n");
+  assert(strstr(pi, "OK AVOID_GOTO"));
+  Send(&huart2, "avoid status\n");
+  assert(strstr(pi, "goal_mm=2000,-250") && strstr(pi, "remaining_mm=2016"));
+  Send(&huart2, "avoid stop\n");
+  assert(strstr(pi, "OK AVOID_STOP"));
   puts("robot integration checks passed");
   return 0;
 }

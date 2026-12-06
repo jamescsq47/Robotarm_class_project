@@ -78,12 +78,20 @@ static void ArmStatus(SerialLink link)
 
 static void AvoidStatusReply(SerialLink link)
 {
-  char text[128];
+  char text[224];
   AvoidStatus status = Avoid_GetStatus();
-  (void)snprintf(text, sizeof(text),
+  if (status.has_goal) {
+    (void)snprintf(text, sizeof(text),
+                 "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu x_mm=%ld y_mm=%ld goal_mm=%d,%d remaining_mm=%lu\r\n",
+                 status.state, (long)status.heading_deg, (long)status.target_deg,
+                 (unsigned long)status.distance_mm, (long)status.x_mm, (long)status.y_mm,
+                 (int)status.goal_x_mm, (int)status.goal_y_mm, (unsigned long)status.remaining_mm);
+  } else {
+    (void)snprintf(text, sizeof(text),
                  "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu\r\n",
                  status.state, (long)status.heading_deg, (long)status.target_deg,
                  (unsigned long)status.distance_mm);
+  }
   (void)Serial_Send(link, text);
 }
 
@@ -194,7 +202,7 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
     case CMD_HELP:
       (void)Serial_Send(link, "OK HELP\r\nping | status | stop | !\r\n"
         "car LEFT RIGHT [MS] | car stop\r\n"
-        "avoid start [DEG] | avoid status | avoid stop\r\n"
+        "avoid goto X_MM Y_MM | avoid start [DEG] | avoid status | avoid stop\r\n"
         "arm enable | disable | status | stop | reset | pick\r\n"
         "arm move P1 P2 P3 P4 P5 P6 MS\r\n"
         "imu | lidar start | lidar stop | lidar status | lidar frame\r\n"
@@ -227,8 +235,12 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
       (void)Serial_Send(link, "OK CAR_STOP\r\n");
       break;
     case CMD_AVOID_START:
+    case CMD_AVOID_GOTO:
       if (car_active || Avoid_IsActive()) {
         (void)Serial_Send(link, "ERR CAR_BUSY\r\n");
+      } else if (cmd->kind == CMD_AVOID_GOTO) {
+        Avoid_Goto(cmd->values[0], cmd->values[1], now);
+        (void)Serial_Send(link, "OK AVOID_GOTO\r\n");
       } else {
         Avoid_Start(cmd->values[0], now);
         (void)Serial_Send(link, "OK AVOID_START\r\n");

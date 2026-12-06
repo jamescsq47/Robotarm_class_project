@@ -101,6 +101,13 @@ Command Command_Parse(char *line)
   if (*first == '\0') return (Command){.kind = CMD_EMPTY};
   if (Equal(first, "car") || Equal(first, "m")) return ParseCar(line);
   char *second = Word(&line);
+  if (Equal(first, "avoid") && Equal(second, "goto")) {
+    int32_t x, y;
+    if (!Number(Word(&line), 0, 10000, &x) || !Number(Word(&line), -10000, 10000, &y))
+      return (Command){.kind = CMD_RANGE};
+    if (*SkipSpace(line) != '\0') return (Command){.kind = CMD_INVALID};
+    return (Command){.kind = CMD_AVOID_GOTO, .values = {(int16_t)x, (int16_t)y}};
+  }
   if (Equal(first, "avoid") && Equal(second, "start")) {
     char *heading = Word(&line);
     int32_t degrees = 0;

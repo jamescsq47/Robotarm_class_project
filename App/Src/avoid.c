@@ -22,22 +22,35 @@
 #define STRAIGHT_DUTY 25
 #define INNER_DUTY 19
 #define FRONT_RAYS 181U
+#define ARRIVAL_RADIUS_M 0.12f
+#define MIN_STRAIGHT_PREVIEW_MM 150.0f
+#define PROGRESS_PERIOD_MS 5000U
+#define MIN_PROGRESS_M 0.025f
+#define MAX_DETOUR_M 3.0f
 
-typedef enum { IDLE, CALIBRATING, WAIT_RADAR, DRIVING, BLOCKED, RADAR_LOST, IMU_LOST } State;
+typedef enum {
+  IDLE, CALIBRATING, WAIT_RADAR, DRIVING, BLOCKED, RADAR_LOST, IMU_LOST,
+  ARRIVED, NO_PROGRESS, GOAL_MISSED
+} State;
 typedef enum { STRAIGHT, LEFT, RIGHT, PATH_COUNT } Path;
 
 /* For each path and bearing, the farthest point reached by the safety
  * envelope. A separate limit for the starting footprint identifies newly
  * swept space, where the scan must provide evidence of clearance. */
 static uint16_t start_limit[FRONT_RAYS], limit[PATH_COUNT][FRONT_RAYS];
+static float forward_cos[FRONT_RAYS], side_limit[FRONT_RAYS];
 static State state;
 static Path previous_path;
 static uint32_t started_ms, sample_ms, frame_id;
 static bool has_sample;
 static unsigned bias_count;
 static float bias_x, bias_y, bias_z;
-static float heading, target_heading, velocity_x, velocity_y, distance;
-static float previous_ax, previous_ay, previous_yaw_rate;
+static float heading, target_heading, speed, distance;
+static float previous_ax, previous_yaw_rate;
+static bool has_goal;
+static int16_t goal_x_mm, goal_y_mm;
+static float x_m, y_m, remaining, travel_limit, progress_distance;
+static uint32_t progress_ms;
 
 static uint16_t RayLimit(float px, float py, float dx, float dy)
 {
@@ -63,7 +76,10 @@ void Avoid_Init(void)
   for (unsigned i = 0; i < FRONT_RAYS; ++i) {
     /* RPLIDAR C1 bearings increase clockwise. Chassis +y points left. */
     float angle = (90.0f - (float)i) * RAD_PER_DEG;
-    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, cosf(angle), sinf(angle));
+    forward_cos[i] = fmaxf(cosf(angle), 0.00001f);
+    side_limit[i] = (HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM) /
+                    fmaxf(fabsf(sinf(angle)), 0.00001f);
+    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, forward_cos[i], sinf(angle));
     for (unsigned path = 0; path < PATH_COUNT; ++path) limit[path][i] = start_limit[i];
   }
   for (unsigned path = 0; path < PATH_COUNT; ++path) {
@@ -94,6 +110,11 @@ static bool PathClear(Path path, const RpScan *scan, uint16_t *space)
   *space = UINT16_MAX;
   for (unsigned i = 0; i < FRONT_RAYS; ++i) {
     uint16_t reach = limit[path][i];
+    if (has_goal && path == STRAIGHT && remaining * 1000.0f < STRAIGHT_LOOKAHEAD_MM) {
+      float preview = fmaxf(remaining * 1000.0f, MIN_STRAIGHT_PREVIEW_MM);
+      float front = preview + HALF_LENGTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM - LIDAR_FORWARD_MM;
+      reach = (uint16_t)(fminf(front / forward_cos[i], side_limit[i]) + 1.0f);
+    }
     uint16_t measured = ReadRay(scan, i);
     if (measured != 0U && measured <= reach) return false;
     if (reach <= start_limit[i]) continue;
@@ -145,7 +166,8 @@ static bool ChoosePath(const RpScan *scan, Path *chosen)
     }
     /* Score a short piece of the path for heading, reserve full lookahead
      * for the obstacle check. Prefer continuing the same side in a tie. */
-    float change = path == LEFT ? 18.0f : (path == RIGHT ? -18.0f : 0.0f);
+    float steer_deg = has_goal ? 10.0f : 18.0f;
+    float change = path == LEFT ? steer_deg : (path == RIGHT ? -steer_deg : 0.0f);
     float score = -fabsf(error - change);
     if (path != STRAIGHT) score -= 2.0f;
     if (path == previous_path) score += 1.5f;
@@ -165,18 +187,41 @@ static void Halt(State next)
   state = next;
 }
 
-void Avoid_Start(int16_t heading_deg, uint32_t now)
+static void Begin(uint32_t now)
 {
   state = CALIBRATING;
   started_ms = now;
   bias_count = 0U;
   bias_x = bias_y = bias_z = 0.0f;
-  heading = distance = velocity_x = velocity_y = 0.0f;
-  previous_ax = previous_ay = previous_yaw_rate = 0.0f;
-  target_heading = heading_deg * RAD_PER_DEG;
+  heading = distance = speed = x_m = y_m = 0.0f;
+  previous_ax = previous_yaw_rate = 0.0f;
   has_sample = false;
   previous_path = STRAIGHT;
   if (Lidar_FreshScan(now) == NULL) Lidar_Request(true);
+}
+
+void Avoid_Start(int16_t heading_deg, uint32_t now)
+{
+  has_goal = false;
+  target_heading = heading_deg * RAD_PER_DEG;
+  Begin(now);
+}
+
+static void UpdateGoal(void)
+{
+  float dx = goal_x_mm * 0.001f - x_m, dy = goal_y_mm * 0.001f - y_m;
+  target_heading = atan2f(dy, dx);
+  remaining = hypotf(dx, dy);
+}
+
+void Avoid_Goto(int16_t x_mm, int16_t y_mm, uint32_t now)
+{
+  has_goal = true;
+  goal_x_mm = x_mm;
+  goal_y_mm = y_mm;
+  Begin(now);
+  UpdateGoal();
+  travel_limit = remaining + MAX_DETOUR_M;
 }
 
 bool Avoid_IsActive(void)
@@ -197,21 +242,33 @@ static void Integrate(const MPU6050_RawData *imu, float dt)
   heading = Wrap(heading + turn);
   previous_yaw_rate = yaw_rate;
 
-  /* Flat-floor estimate. The stationary average subtracts horizontal gravity
-   * leakage and zero offset at startup. Distance never enters ChoosePath. */
+  /* Estimate forward speed from bias-corrected longitudinal acceleration.
+   * Project each increment along the integrated mid-sample heading. */
   float ax = (imu->accel_x - bias_x) * (9.80665f / 16384.0f);
-  float ay = (imu->accel_y - bias_y) * (9.80665f / 16384.0f);
   if (fabsf(ax) < 0.06f) ax = 0.0f;
-  if (fabsf(ay) < 0.06f) ay = 0.0f;
-  float c = cosf(mid), s = sinf(mid);
-  float wx = c * ax - s * ay, wy = s * ax + c * ay;
-  float speed = sqrtf(velocity_x * velocity_x + velocity_y * velocity_y);
-  velocity_x += (previous_ax + wx) * (0.5f * dt);
-  velocity_y += (previous_ay + wy) * (0.5f * dt);
-  float next_speed = sqrtf(velocity_x * velocity_x + velocity_y * velocity_y);
-  distance += (speed + next_speed) * (0.5f * dt);
-  previous_ax = wx;
-  previous_ay = wy;
+  float next_speed = fmaxf(0.0f, speed + (previous_ax + ax) * (0.5f * dt));
+  float advance = (speed + next_speed) * (0.5f * dt);
+  distance += advance;
+  x_m += advance * cosf(mid);
+  y_m += advance * sinf(mid);
+  speed = next_speed;
+  previous_ax = ax;
+}
+
+static bool CheckGoal(uint32_t now)
+{
+  UpdateGoal();
+  if (remaining <= ARRIVAL_RADIUS_M) {
+    Halt(ARRIVED);
+  } else if (distance > travel_limit ||
+             (remaining < 0.35f && fabsf(Wrap(target_heading - heading)) > 90.0f * RAD_PER_DEG)) {
+    Halt(GOAL_MISSED);
+  } else if (now - progress_ms >= PROGRESS_PERIOD_MS) {
+    if (distance - progress_distance < MIN_PROGRESS_M) Halt(NO_PROGRESS);
+    progress_distance = distance;
+    progress_ms = now;
+  }
+  return Avoid_IsActive();
 }
 
 void Avoid_Process(uint32_t now)
@@ -249,10 +306,15 @@ void Avoid_Process(uint32_t now)
         return;
       }
       Integrate(&imu, elapsed * 0.001f);
+      if (has_goal && !CheckGoal(now)) return;
     }
   }
   if (state == CALIBRATING) {
     if (now - started_ms >= START_TIMEOUT_MS) Halt(IMU_LOST);
+    return;
+  }
+  if (state == WAIT_RADAR && has_goal && remaining <= ARRIVAL_RADIUS_M) {
+    Halt(ARRIVED);
     return;
   }
   const RpScan *scan = Lidar_FreshScan(now);
@@ -268,6 +330,10 @@ void Avoid_Process(uint32_t now)
     Halt(BLOCKED);
     return;
   }
+  if (state != DRIVING) {
+    progress_ms = now;
+    progress_distance = 0.0f;
+  }
   MX1919_SetDuty(path == LEFT ? INNER_DUTY : STRAIGHT_DUTY,
                  path == RIGHT ? INNER_DUTY : STRAIGHT_DUTY);
   previous_path = path;
@@ -277,9 +343,17 @@ void Avoid_Process(uint32_t now)
 AvoidStatus Avoid_GetStatus(void)
 {
   static const char *const names[] = {
-    "idle", "calibrating", "wait_radar", "driving", "blocked", "radar_lost", "imu_lost"
+    "idle", "calibrating", "wait_radar", "driving", "blocked", "radar_lost", "imu_lost",
+    "arrived", "no_progress", "goal_missed"
   };
-  return (AvoidStatus){names[state], (int32_t)roundf(heading / RAD_PER_DEG),
-                       (int32_t)roundf(target_heading / RAD_PER_DEG),
-                       (uint32_t)fminf(distance * 1000.0f, 4000000000.0f)};
+  return (AvoidStatus){
+    .state = names[state], .heading_deg = (int32_t)roundf(heading / RAD_PER_DEG),
+    .target_deg = (int32_t)roundf(target_heading / RAD_PER_DEG),
+    .distance_mm = (uint32_t)fminf(distance * 1000.0f, 4000000000.0f),
+    .has_goal = has_goal,
+    .x_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(x_m * 1000.0f, 2.0e9f))),
+    .y_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(y_m * 1000.0f, 2.0e9f))),
+    .goal_x_mm = has_goal ? goal_x_mm : 0, .goal_y_mm = has_goal ? goal_y_mm : 0,
+    .remaining_mm = has_goal ? (uint32_t)roundf(remaining * 1000.0f) : 0U
+  };
 }

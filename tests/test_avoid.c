@@ -38,7 +38,7 @@ static void PublishScan(void)
   scan.period_ms = 100U;
 }
 
-static void Start(int16_t target)
+static void Start(int16_t target, int16_t goal_x)
 {
   Avoid_Stop();
   MX1919_Stop();
@@ -46,7 +46,8 @@ static void Start(int16_t target)
   for (unsigned i = 0; i < RP_BINS; ++i) scan.distance_mm[i] = 2500;
   imu = (MPU6050_RawData){.accel_x = 120, .accel_y = -90, .accel_z = 16384, .gyro_z = 131};
   PublishScan();
-  Avoid_Start(target, now);
+  if (goal_x != 0) Avoid_Goto(goal_x, 0, now);
+  else Avoid_Start(target, now);
   for (unsigned i = 0; i < 20U; ++i) {
     now += 50U;
     imu_time = now;
@@ -75,19 +76,20 @@ static float RangeToBox(float x, float y, float heading)
   return enter <= exit ? enter : 2.5f;
 }
 
-static void CheckBoxBypass(void)
+static void CheckBoxBypass(bool fixed_goal)
 {
-  Start(0);
+  Start(0, fixed_goal ? 3000 : 0);
   float x = 0.0f, y = 0.0f, yaw = 0.0f;
   const float rad = 0.01745329252f;
   bool turned = false, resumed = false;
   /* Model the existing 1% / 10 ms drive ramp and a 20 cm wheel track. */
   int actual_left = 0, actual_right = 0;
-  for (unsigned i = 0; i < 500U && x < 3.0f; ++i) {
+  float prev_speed = 0.0f, v = 0.0f;
+  for (unsigned i = 0; i < 520U && Avoid_IsActive() && (fixed_goal || x < 3.0f); ++i) {
     for (unsigned j = 0; j < 5U; ++j) {
       if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
       if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
-      float v = .006f * (actual_left + actual_right) * .5f;
+      v = .006f * (actual_left + actual_right) * .5f;
       float w = .006f * ((float)actual_right - actual_left) / .20f;
       x += .01f * v * cosf(yaw + .005f * w);
       y += .01f * v * sinf(yaw + .005f * w);
@@ -113,6 +115,8 @@ static void CheckBoxBypass(void)
     }
     now += 50U;
     imu_time = now;
+    imu.accel_x = (int16_t)(120L + lroundf((v - prev_speed) / .05f * 16384.0f / 9.80665f));
+    prev_speed = v;
     if (i % 2U == 0U) {
       for (unsigned a = 0; a < RP_BINS; ++a) {
         scan.distance_mm[a] = (uint16_t)(1000.0f * RangeToBox(x + .075f * cosf(yaw),
@@ -121,11 +125,46 @@ static void CheckBoxBypass(void)
       PublishScan();
     }
     Avoid_Process(now);
-    assert(Avoid_IsActive() && left > 0 && right > 0 && left <= 25 && right <= 25);
+    if (Avoid_IsActive()) assert(left > 0 && right > 0 && left <= 25 && right <= 25);
     if (left != right) turned = true;
     if (turned && left == 25 && right == 25 && x > 2.25f) resumed = true;
   }
-  assert(x >= 3.0f && turned && resumed && fabsf(yaw) < 12.0f * rad);
+  assert(turned && resumed);
+  if (fixed_goal) {
+    AvoidStatus result = Avoid_GetStatus();
+    if (strcmp(result.state, "arrived") != 0 || hypotf(x - 3.0f, y) >= .20f)
+      fprintf(stderr, "goal: %s sim=(%.3f,%.3f) estimated=(%ld,%ld) remaining=%lu heading=%ld\n",
+              result.state, x, y, (long)result.x_mm, (long)result.y_mm,
+              (unsigned long)result.remaining_mm, (long)result.heading_deg);
+    assert(strcmp(result.state, "arrived") == 0 && result.remaining_mm <= 120U);
+    assert(hypotf(x - 3.0f, y) < .20f && left == 0 && right == 0);
+  } else {
+    assert(x >= 3.0f && fabsf(yaw) < 12.0f * rad);
+  }
+}
+
+static void CheckStopBeforeWall(void)
+{
+  Start(0, 2000);
+  float x = 0.0f, speed = 0.0f;
+  for (unsigned i = 0; i < 300U && Avoid_IsActive(); ++i) {
+    assert(left == 25 && right == 25);
+    float next_speed = fminf(.15f, speed + .03f);
+    imu.accel_x = (int16_t)(120L + lroundf((next_speed - speed) / .05f * 16384.0f / 9.80665f));
+    x += (speed + next_speed) * .025f;
+    speed = next_speed;
+    now += 50U;
+    imu_time = now;
+    for (unsigned a = 0; a < RP_BINS; ++a) {
+      float cosine = cosf(a * .01745329252f);
+      float ray = cosine > .01f ? fminf((2.40f - x - .075f) / cosine, 2.5f) : 2.5f;
+      scan.distance_mm[a] = (uint16_t)(ray * 1000.0f);
+    }
+    PublishScan();
+    Avoid_Process(now);
+  }
+  assert(strcmp(Avoid_GetStatus().state, "arrived") == 0);
+  assert(fabsf(x - 2.0f) < .15f && left == 0 && right == 0);
 }
 
 int main(void)
@@ -135,7 +174,7 @@ int main(void)
   assert(lidar_requested && left == 0 && right == 0);
   Avoid_Stop();
 
-  Start(0);
+  Start(0, 0);
   assert(left == 25 && right == 25);
   scan.distance_mm[180] = 1U; /* rear blind region */
   imu.accel_x += 1638;
@@ -156,24 +195,35 @@ int main(void)
   assert(!Avoid_IsActive() && left == 0 && right == 0);
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0);
 
-  Start(-25);
+  Start(-25, 0);
   assert(left == 25 && right == 19);
   imu_online = false;
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
 
-  Start(0);
+  Start(0, 0);
   scan.distance_mm[0] = 145U; /* 95 mm in front of the bumper */
   PublishScan();
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
 
-  Start(0);
+  Start(0, 0);
   memset(scan.distance_mm, 0, sizeof(scan.distance_mm));
   PublishScan();
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
 
-  CheckBoxBypass();
+  CheckBoxBypass(false);
+  CheckBoxBypass(true);
+  CheckStopBeforeWall();
+  Start(0, 2000);
+  for (unsigned i = 0; i < 100U; ++i) {
+    now += 50U;
+    imu_time = now;
+    PublishScan();
+    Avoid_Process(now);
+  }
+  assert(strcmp(Avoid_GetStatus().state, "no_progress") == 0);
+  assert(left == 0 && right == 0);
   return 0;
 }
