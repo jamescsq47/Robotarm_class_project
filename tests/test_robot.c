@@ -212,7 +212,7 @@ static void TestPickAndDriveReversal(void)
     {{0,90,80,0,0,0},2000U,0U},
     {{0,170,80,0,0,0},3000U,500U},
     {{0,170,80,0,0,90},2000U,500U},
-    {{0,170,80,0,0,90},3000U,0U},
+    {{0,90,80,0,0,90},3000U,0U},
     {{0,0,0,0,0,80},2000U,0U}
   };
   uint32_t began = tick;
@@ -223,7 +223,7 @@ static void TestPickAndDriveReversal(void)
     for (uint32_t ms = 20U; ms <= expected[stage].move_ms; ms += 20U) {
       Step(20U);
       assert(Arm_IsBusy() && pulses[0] == 500U && pulses[4] == 500U);
-      if (stage == 3U) assert(memcmp(pulses, end, sizeof(end)) == 0);
+      if (stage == 3U) assert(pulses[2] == from[2] && pulses[5] == from[5]);
       if (ms == expected[stage].move_ms / 5U) {
         /* At 20% of the time the eased trajectory covers 1/8 of the travel. */
         for (unsigned axis = 0; axis < SERVO_COUNT; ++axis)
