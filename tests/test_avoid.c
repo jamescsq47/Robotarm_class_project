@@ -83,7 +83,7 @@ static void CheckBoxBypass(void)
   bool turned = false, resumed = false;
   /* Model the existing 1% / 10 ms drive ramp and a 20 cm wheel track. */
   int actual_left = 0, actual_right = 0;
-  for (unsigned i = 0; i < 240U && x < 3.0f; ++i) {
+  for (unsigned i = 0; i < 500U && x < 3.0f; ++i) {
     for (unsigned j = 0; j < 5U; ++j) {
       if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
       if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
@@ -121,9 +121,9 @@ static void CheckBoxBypass(void)
       PublishScan();
     }
     Avoid_Process(now);
-    assert(Avoid_IsActive() && left > 0 && right > 0 && left <= 50 && right <= 50);
+    assert(Avoid_IsActive() && left > 0 && right > 0 && left <= 25 && right <= 25);
     if (left != right) turned = true;
-    if (turned && left == 50 && right == 50 && x > 2.25f) resumed = true;
+    if (turned && left == 25 && right == 25 && x > 2.25f) resumed = true;
   }
   assert(x >= 3.0f && turned && resumed && fabsf(yaw) < 12.0f * rad);
 }
@@ -136,7 +136,7 @@ int main(void)
   Avoid_Stop();
 
   Start(0);
-  assert(left == 50 && right == 50);
+  assert(left == 25 && right == 25);
   scan.distance_mm[180] = 1U; /* rear blind region */
   imu.accel_x += 1638;
   imu.gyro_z += 1310;
@@ -157,7 +157,7 @@ int main(void)
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0);
 
   Start(-25);
-  assert(left == 50 && right == 37);
+  assert(left == 25 && right == 19);
   imu_online = false;
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
