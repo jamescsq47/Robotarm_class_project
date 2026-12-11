@@ -1,5 +1,6 @@
 #include "robot_app.h"
 #include "arm.h"
+#include "bmm150.h"
 #include "command.h"
 #include "i2c.h"
 #include "iwdg.h"
@@ -11,6 +12,7 @@
 #include <string.h>
 
 #define FRAME_BATCH 30U
+#define PI_MONITOR_DEPTH 4U
 
 typedef struct {
   uint16_t distance[RP_BINS];
@@ -25,6 +27,56 @@ static uint32_t car_started, car_duration;
 static uint8_t stop_ack;
 static uint32_t zigbee_lines, zigbee_bad_lines, zigbee_rx_ms;
 static char zigbee_last[SERIAL_LINE_SIZE];
+static char pi_last[SERIAL_LINE_SIZE];
+static char pi_monitor_queue[PI_MONITOR_DEPTH][SERIAL_LINE_SIZE];
+static uint8_t pi_monitor_head, pi_monitor_count;
+static uint32_t pi_monitor_dropped;
+static bool pi_monitor_enabled;
+
+static void RecordPiLine(const char *line)
+{
+  strcpy(pi_last, line);
+  if (!pi_monitor_enabled) return;
+  if (pi_monitor_count == PI_MONITOR_DEPTH) {
+    ++pi_monitor_dropped;
+    return;
+  }
+  unsigned tail = (pi_monitor_head + pi_monitor_count) % PI_MONITOR_DEPTH;
+  strcpy(pi_monitor_queue[tail], line);
+  ++pi_monitor_count;
+}
+
+static void ProcessPiMonitor(void)
+{
+  if (pi_monitor_count == 0U || !Serial_CanWrite(LINK_PC)) return;
+  char text[SERIAL_LINE_SIZE + 24U];
+  (void)snprintf(text, sizeof(text), "DATA PI_RX text=%s\r\n", pi_monitor_queue[pi_monitor_head]);
+  if (Serial_Send(LINK_PC, text)) {
+    pi_monitor_head = (uint8_t)((pi_monitor_head + 1U) % PI_MONITOR_DEPTH);
+    --pi_monitor_count;
+  }
+}
+
+static void PiMonitorCommand(SerialLink link, CommandKind kind)
+{
+  if (link != LINK_PC) {
+    (void)Serial_Send(link, "ERR PC_ONLY\r\n");
+    return;
+  }
+  if (kind == CMD_PI_LAST) {
+    char text[SERIAL_LINE_SIZE + 64U];
+    (void)snprintf(text, sizeof(text), "DATA PI_LAST monitor=%s dropped=%lu text=%s\r\n",
+                   pi_monitor_enabled ? "on" : "off", (unsigned long)pi_monitor_dropped, pi_last);
+    (void)Serial_Send(link, text);
+    return;
+  }
+  pi_monitor_enabled = kind == CMD_PI_ON;
+  if (!pi_monitor_enabled) {
+    pi_monitor_head = 0U;
+    pi_monitor_count = 0U;
+  }
+  (void)Serial_Send(link, pi_monitor_enabled ? "OK PI_MONITOR ON\r\n" : "OK PI_MONITOR OFF\r\n");
+}
 
 static void CarStop(void)
 {
@@ -89,6 +141,22 @@ static void ImuStatus(SerialLink link, uint32_t now)
     (long)MPU6050_AccelToMilliG(data.accel_x), (long)MPU6050_AccelToMilliG(data.accel_y),
     (long)MPU6050_AccelToMilliG(data.accel_z), (long)MPU6050_GyroToMilliDps(data.gyro_x),
     (long)MPU6050_GyroToMilliDps(data.gyro_y), (long)MPU6050_GyroToMilliDps(data.gyro_z));
+  (void)Serial_Send(link, text);
+}
+
+static void MagStatus(SerialLink link, uint32_t now)
+{
+  char text[125];
+  BMM150_Sample data;
+  uint32_t age;
+  if (!BMM150_GetSample(now, &data, &age)) {
+    (void)Serial_Send(link, "ERR MAG_UNAVAILABLE\r\n");
+    return;
+  }
+  (void)snprintf(text, sizeof(text),
+    "DATA MAG addr=0x%02X age_ms=%lu field_nt=%ld,%ld,%ld heading_cdeg=%ld\r\n",
+    (unsigned)BMM150_I2C_ADDRESS, (unsigned long)age, (long)data.x_nt,
+    (long)data.y_nt, (long)data.z_nt, (long)data.heading_cdeg);
   (void)Serial_Send(link, text);
 }
 
@@ -183,8 +251,9 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
         "car LEFT RIGHT [MS] | car stop\r\n"
         "arm enable | disable | status | stop | reset | pick\r\n"
         "arm move P1 P2 P3 P4 P5 P6 MS\r\n"
-        "imu | lidar start | lidar stop | lidar status | lidar frame\r\n"
-        "zigbee status | zigbee send TEXT\r\n");
+        "imu | mag | lidar start | lidar stop | lidar status | lidar frame\r\n"
+        "zigbee status | zigbee send TEXT\r\n"
+        "PC only: pi on | pi off | pi last\r\n");
       break;
     case CMD_PING:
       (void)Serial_Send(link, "OK PONG\r\n");
@@ -238,6 +307,14 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
     case CMD_IMU:
       ImuStatus(link, now);
       break;
+    case CMD_MAG:
+      MagStatus(link, now);
+      break;
+    case CMD_PI_ON:
+    case CMD_PI_OFF:
+    case CMD_PI_LAST:
+      PiMonitorCommand(link, cmd->kind);
+      break;
     case CMD_LIDAR_START:
     case CMD_LIDAR_STOP:
       Lidar_Request(cmd->kind == CMD_LIDAR_START);
@@ -270,6 +347,7 @@ static bool CheckEmergency(void)
   if (sources != 0U) {
     StopMotion();
     stop_ack |= sources;
+    if ((sources & (1U << LINK_PI)) != 0U) RecordPiLine("!");
   }
   return sources != 0U;
 }
@@ -291,6 +369,7 @@ static void PollControl(SerialLink link)
     StopMotion();
     (void)Serial_Send(link, "ERR RX_LINE\r\n");
   } else if (result == LINE_READY) {
+    if (link == LINK_PI) RecordPiLine(line);
     char input[SERIAL_LINE_SIZE];
     strcpy(input, line);
     Command cmd = Command_Parse(input);
@@ -307,6 +386,7 @@ void RobotApp_Init(void)
   uint32_t now = HAL_GetTick();
   Lidar_Init(now);
   MPU6050_Begin(&hi2c1, now);
+  BMM150_Begin(&hi2c2, now);
   (void)Serial_Send(LINK_PC, "READY CAR_ARM F407 protocol=1\r\n");
 }
 
@@ -323,6 +403,7 @@ void RobotApp_Process(void)
   PollControl(LINK_PI);
   ProcessExport(LINK_PC);
   ProcessExport(LINK_PI);
+  ProcessPiMonitor();
 
   const char *line;
   LineResult received = Serial_ReadLine(LINK_ZIGBEE, HAL_GetTick(), &line);
@@ -337,6 +418,8 @@ void RobotApp_Process(void)
   Lidar_Process(HAL_GetTick());
   CheckEmergency();
   MPU6050_Process(HAL_GetTick());
+  CheckEmergency();
+  BMM150_Process(HAL_GetTick());
   CheckEmergency();
   (void)HAL_IWDG_Refresh(&hiwdg);
 }
