@@ -1,8 +1,10 @@
 #include "avoid.h"
+#include "imu_pose.h"
 #include "lidar_link.h"
 #include "mpu6050.h"
 #include "mx1919.h"
 #include <math.h>
+#include <string.h>
 
 #define RAD_PER_DEG 0.01745329252f
 #define HALF_LENGTH_MM 125.0f
@@ -11,17 +13,27 @@
 #define SAFETY_MM 100.0f
 /* Covers discrete poses and the 1-degree radar binning in the local corridor. */
 #define GEOMETRY_MARGIN_MM 20.0f
-#define LOOKAHEAD_MM 450U
 #define STRAIGHT_LOOKAHEAD_MM 900U
+#define SHORT_STRAIGHT_LOOKAHEAD_MM 650U
 #define PATH_STEP_MM 15U
-#define ARC_RADIUS_MM 650.0f
+#define WHEEL_TRACK_MM 200.0f
+#define TURN_CHECK_DEG 45U
+#define TURN_STEP_DEG 3U
 #define SCAN_MAX_AGE_MS 250U
 #define IMU_MAX_AGE_MS 150U
 #define START_TIMEOUT_MS 8000U
+#define CLEARANCE_TIMEOUT_MS 2000U
+#define CLEARANCE_FRAMES 2U
+#define START_HISTORY_FRAMES 2U
 #define BIAS_SAMPLES 20U
+#define ALIGN_TIMEOUT_MS 1200U
+#define ALIGN_DUTY 60
+#define ALIGN_BUFFER_SAMPLES 32U
 #define STRAIGHT_DUTY 25
-#define INNER_DUTY 19
-#define FRONT_RAYS 181U
+#define TURN_OUTER_DUTY 60
+#define SCAN_CENTER 180U
+#define FRONT_HALF_DEG 90U
+#define STRAIGHT_SCAN_HALF_DEG 60U
 #define ARRIVAL_RADIUS_M 0.12f
 #define MIN_STRAIGHT_PREVIEW_MM 150.0f
 #define PROGRESS_PERIOD_MS 5000U
@@ -31,22 +43,35 @@
 #define MAX_DETOUR_M 3.0f
 
 typedef enum {
-  IDLE, CALIBRATING, WAIT_RADAR, DRIVING, BLOCKED, RADAR_LOST, IMU_LOST,
-  ARRIVED, NO_PROGRESS, GOAL_MISSED
+  IDLE, CALIBRATING, WAIT_RADAR, WAIT_CLEAR, ALIGNING, DRIVING, BLOCKED, SCAN_UNKNOWN, RADAR_LOST, IMU_LOST,
+  ALIGN_FAILED, ARRIVED, NO_PROGRESS, GOAL_MISSED
 } State;
 typedef enum { STRAIGHT, LEFT, RIGHT, PATH_COUNT } Path;
+typedef enum { CLEAR, UNKNOWN, OBSTACLE } Clearance;
 
 /* For each path and bearing, the farthest point reached by the safety
  * envelope. A separate limit for the starting footprint identifies newly
  * swept space, where the scan must provide evidence of clearance. */
-static uint16_t start_limit[FRONT_RAYS], limit[PATH_COUNT][FRONT_RAYS];
-static float forward_cos[FRONT_RAYS], side_limit[FRONT_RAYS];
+static uint16_t start_limit[RP_BINS], limit[PATH_COUNT][RP_BINS];
+static float ray_cos[RP_BINS], ray_sin[RP_BINS];
 static State state;
 static Path previous_path;
-static uint32_t started_ms, sample_ms, frame_id;
+static uint32_t started_ms, sample_ms, frame_id, scan_period_ms;
+static uint32_t clearance_started_ms;
+static unsigned clearance_count, history_count, history_next;
+static Path clearance_path;
+static bool clearance_align;
+static struct { uint16_t distance[RP_BINS]; uint32_t completed_ms; } start_history[START_HISTORY_FRAMES];
+static uint16_t combined_scan[RP_BINS];
 static bool has_sample;
 static unsigned bias_count;
 static float bias_x, bias_y, bias_z;
+static float mean_accel[3], mean_gyro[3];
+static MPU6050_RawData stationary;
+static struct { MPU6050_RawData imu; uint32_t elapsed; } align_samples[ALIGN_BUFFER_SAMPLES];
+static unsigned align_count;
+static uint32_t align_started_ms;
+static bool needs_alignment, radar_only;
 static float heading, target_heading, speed, distance;
 static float previous_ax, previous_yaw_rate;
 static bool has_goal;
@@ -74,67 +99,97 @@ static uint16_t RayLimit(float px, float py, float dx, float dy)
   return enter <= exit ? (uint16_t)(exit + 1.0f) : 0U;
 }
 
+static void IncludeFootprint(Path path, float x, float y, float pose_heading)
+{
+  float c = cosf(pose_heading), s = sinf(pose_heading), rx = LIDAR_FORWARD_MM - x;
+  for (unsigned i = 0; i < RP_BINS; ++i) {
+    float dx = c * ray_cos[i] + s * ray_sin[i];
+    float dy = -s * ray_cos[i] + c * ray_sin[i];
+    uint16_t reach = RayLimit(c * rx - s * y, -s * rx - c * y, dx, dy);
+    if (reach > limit[path][i]) limit[path][i] = reach;
+  }
+}
+
 void Avoid_Init(void)
 {
-  for (unsigned i = 0; i < FRONT_RAYS; ++i) {
+  for (unsigned i = 0; i < RP_BINS; ++i) {
     /* RPLIDAR C1 bearings increase clockwise. Chassis +y points left. */
-    float angle = (90.0f - (float)i) * RAD_PER_DEG;
-    forward_cos[i] = fmaxf(cosf(angle), 0.00001f);
-    side_limit[i] = (HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM) /
-                    fmaxf(fabsf(sinf(angle)), 0.00001f);
-    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, forward_cos[i], sinf(angle));
+    float angle = ((float)SCAN_CENTER - (float)i) * RAD_PER_DEG;
+    ray_cos[i] = cosf(angle);
+    ray_sin[i] = sinf(angle);
+    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, ray_cos[i], ray_sin[i]);
     for (unsigned path = 0; path < PATH_COUNT; ++path) limit[path][i] = start_limit[i];
   }
-  for (unsigned path = 0; path < PATH_COUNT; ++path) {
-    unsigned horizon = path == STRAIGHT ? STRAIGHT_LOOKAHEAD_MM : LOOKAHEAD_MM;
-    for (unsigned travel = PATH_STEP_MM; travel <= horizon; travel += PATH_STEP_MM) {
-      float turn = path == STRAIGHT ? 0.0f : (float)travel / ARC_RADIUS_MM;
+  for (unsigned travel = PATH_STEP_MM; travel <= STRAIGHT_LOOKAHEAD_MM; travel += PATH_STEP_MM) {
+    IncludeFootprint(STRAIGHT, (float)travel, 0.0f, 0.0f);
+  }
+  for (Path path = LEFT; path <= RIGHT; ++path) {
+    /* The inside wheel coasts. Cover the nominal pivot and a wider sweep. */
+    for (unsigned angle = TURN_STEP_DEG; angle <= TURN_CHECK_DEG; angle += TURN_STEP_DEG) {
+      float turn = angle * RAD_PER_DEG;
       float side = path == RIGHT ? -1.0f : 1.0f;
-      float x = path == STRAIGHT ? (float)travel : ARC_RADIUS_MM * sinf(turn);
-      float y = side * ARC_RADIUS_MM * (1.0f - cosf(turn));
-      float h = side * turn, c = cosf(h), s = sinf(h);
-      float rx = LIDAR_FORWARD_MM - x;
-      for (unsigned i = 0; i < FRONT_RAYS; ++i) {
-        float angle = (90.0f - (float)i) * RAD_PER_DEG - h;
-        uint16_t reach = RayLimit(c * rx - s * y, -s * rx - c * y, cosf(angle), sinf(angle));
-        if (reach > limit[path][i]) limit[path][i] = reach;
+      for (float radius = 0.5f * WHEEL_TRACK_MM; radius <= WHEEL_TRACK_MM; radius += 0.5f * WHEEL_TRACK_MM) {
+        IncludeFootprint(path, radius * sinf(turn), side * radius * (1.0f - cosf(turn)), side * turn);
       }
     }
   }
 }
 
-static uint16_t ReadRay(const RpScan *scan, unsigned ray)
+static uint16_t ReadRay(const uint16_t *ranges, unsigned ray)
 {
-  return scan->distance_mm[(ray + RP_BINS - 90U) % RP_BINS];
+  return ranges[(ray + RP_BINS - SCAN_CENTER) % RP_BINS];
 }
 
-static bool PathClear(Path path, const RpScan *scan, uint16_t *space)
+static Clearance CheckPath(Path path, const uint16_t *ranges, uint16_t *space, float straight_preview)
 {
   *space = UINT16_MAX;
-  for (unsigned i = 0; i < FRONT_RAYS; ++i) {
+  bool missing = false;
+  /* Wiring occludes the sides. Straight motion gains no new swept space
+   * outside this sector. Turns can enter that space and still check it. */
+  unsigned first = path == STRAIGHT ? SCAN_CENTER - STRAIGHT_SCAN_HALF_DEG : 0U;
+  unsigned end = path == STRAIGHT ? SCAN_CENTER + STRAIGHT_SCAN_HALF_DEG + 1U : RP_BINS;
+  for (unsigned i = first; i < end; ++i) {
     uint16_t reach = limit[path][i];
-    if (has_goal && path == STRAIGHT && remaining * 1000.0f < STRAIGHT_LOOKAHEAD_MM) {
-      float preview = fmaxf(remaining * 1000.0f, MIN_STRAIGHT_PREVIEW_MM);
-      float front = preview + HALF_LENGTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM - LIDAR_FORWARD_MM;
-      reach = (uint16_t)(fminf(front / forward_cos[i], side_limit[i]) + 1.0f);
+    if (path == STRAIGHT && straight_preview < STRAIGHT_LOOKAHEAD_MM) {
+      float front = straight_preview + HALF_LENGTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM - LIDAR_FORWARD_MM;
+      float side = (HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM) / fmaxf(fabsf(ray_sin[i]), 0.00001f);
+      reach = (uint16_t)(fminf(front / ray_cos[i], side) + 1.0f);
     }
-    uint16_t measured = ReadRay(scan, i);
-    if (measured != 0U && measured <= reach) return false;
+    bool rear = i < SCAN_CENTER - FRONT_HALF_DEG || i > SCAN_CENTER + FRONT_HALF_DEG;
+    if (rear && reach <= start_limit[i]) continue;
+    uint16_t measured = ReadRay(ranges, i);
+    if (measured != 0U && measured <= reach) return OBSTACLE;
     if (reach <= start_limit[i]) continue;
     if (measured == 0U) {
       /* Bridge only a few missing one-degree bins with valid measurements
        * on both sides. An unsupported direction remains unknown. */
       unsigned left = i, right = i;
-      while (left > 0U && i - left < 3U && ReadRay(scan, left) == 0U) --left;
-      while (right + 1U < FRONT_RAYS && right - i < 3U && ReadRay(scan, right) == 0U) ++right;
-      uint16_t a = ReadRay(scan, left), b = ReadRay(scan, right);
+      while (left > first && i - left < 3U && ReadRay(ranges, left) == 0U) --left;
+      while (right + 1U < end && right - i < 3U && ReadRay(ranges, right) == 0U) ++right;
+      uint16_t a = ReadRay(ranges, left), b = ReadRay(ranges, right);
       measured = a < b ? a : b;
-      if (measured <= reach) return false;
+      if (measured <= reach) {
+        missing = true;
+        continue;
+      }
     }
     uint16_t slack = measured - reach;
     if (slack < *space) *space = slack;
   }
-  return true;
+  return missing ? UNKNOWN : CLEAR;
+}
+
+static Clearance PathClear(Path path, const uint16_t *ranges, uint16_t *space)
+{
+  float preview = has_goal && !needs_alignment ? fmaxf(remaining * 1000.0f, MIN_STRAIGHT_PREVIEW_MM)
+                                               : STRAIGHT_LOOKAHEAD_MM;
+  return CheckPath(path, ranges, space, preview);
+}
+
+static Clearance ShortStraightClear(const uint16_t *ranges)
+{
+  uint16_t space;
+  return CheckPath(STRAIGHT, ranges, &space, SHORT_STRAIGHT_LOOKAHEAD_MM);
 }
 
 static float Wrap(float radians)
@@ -145,13 +200,14 @@ static float Wrap(float radians)
   return radians;
 }
 
-static bool ChoosePath(const RpScan *scan, Path *chosen)
+static Clearance ChoosePath(const uint16_t *ranges, Path *chosen)
 {
   float error = Wrap(target_heading - heading) / RAD_PER_DEG;
   float best = -100000.0f;
   bool found = false;
   uint16_t straight_space;
-  bool straight_clear = PathClear(STRAIGHT, scan, &straight_space);
+  Clearance straight = PathClear(STRAIGHT, ranges, &straight_space);
+  bool straight_clear = straight == CLEAR;
   if (has_goal) {
     if (!straight_clear) {
       detour_grace = true;
@@ -160,25 +216,28 @@ static bool ChoosePath(const RpScan *scan, Path *chosen)
        * as the corresponding turn is clear. Then finish driving straight. */
       Path toward_goal = error > 0.0f ? LEFT : RIGHT;
       uint16_t space;
-      *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && PathClear(toward_goal, scan, &space)
+      *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && PathClear(toward_goal, ranges, &space) == CLEAR
                 ? toward_goal : STRAIGHT;
-      return true;
+      return CLEAR;
     }
   }
   if (!straight_clear && previous_path != STRAIGHT) {
     uint16_t space;
-    if (PathClear(previous_path, scan, &space)) {
+    if (PathClear(previous_path, ranges, &space) == CLEAR) {
       *chosen = previous_path;
-      return true;
+      return CLEAR;
     }
   }
-  for (unsigned path = 0; path < PATH_COUNT; ++path) {
+  bool uncertain = false;
+  for (Path path = STRAIGHT; path < PATH_COUNT; ++path) {
     uint16_t space;
     if (path == STRAIGHT) {
       if (!straight_clear) continue;
       space = straight_space;
-    } else if (!PathClear((Path)path, scan, &space)) {
-      continue;
+    } else {
+      Clearance result = PathClear(path, ranges, &space);
+      if (result == UNKNOWN) uncertain = true;
+      if (result != CLEAR) continue;
     }
     /* Score a short piece of the path for heading, reserve full lookahead
      * for the obstacle check. Prefer continuing the same side in a tie. */
@@ -190,25 +249,38 @@ static bool ChoosePath(const RpScan *scan, Path *chosen)
     score += .004f * fminf(space, 500.0f);
     if (!found || score > best) {
       best = score;
-      *chosen = (Path)path;
+      *chosen = path;
       found = true;
     }
   }
-  return found;
+  if (found) return CLEAR;
+  Clearance short_straight = ShortStraightClear(ranges);
+  if (short_straight == CLEAR) {
+    *chosen = STRAIGHT;
+    return CLEAR;
+  }
+  return uncertain || short_straight == UNKNOWN ? UNKNOWN : OBSTACLE;
 }
 
 static void Halt(State next)
 {
   MX1919_Stop();
+  if (state == ALIGNING) ImuPose_CancelCalibration();
   state = next;
 }
 
 static void Begin(uint32_t now)
 {
+  ImuPose_CancelCalibration();
   state = CALIBRATING;
   started_ms = now;
+  frame_id = scan_period_ms = 0U;
+  history_count = history_next = 0U;
+  clearance_count = 0U;
   bias_count = 0U;
   bias_x = bias_y = bias_z = 0.0f;
+  needs_alignment = !ImuPose_GetStatus(now).forward_known;
+  radar_only = false;
   heading = distance = speed = x_m = y_m = 0.0f;
   previous_ax = previous_yaw_rate = 0.0f;
   has_sample = false;
@@ -243,7 +315,7 @@ void Avoid_Goto(int16_t x_mm, int16_t y_mm, uint32_t now)
 
 bool Avoid_IsActive(void)
 {
-  return state == CALIBRATING || state == WAIT_RADAR || state == DRIVING;
+  return state == CALIBRATING || state == WAIT_RADAR || state == WAIT_CLEAR || state == ALIGNING || state == DRIVING;
 }
 
 void Avoid_Stop(void)
@@ -292,85 +364,266 @@ static bool CheckGoal(uint32_t now)
   return Avoid_IsActive();
 }
 
+static void SetBias(void)
+{
+  MPU6050_RawData body = stationary;
+  ImuPose_TransformSample(&body);
+  bias_x = body.accel_x;
+  bias_y = body.accel_y;
+  bias_z = body.gyro_z;
+}
+
+static void CollectBias(const MPU6050_RawData *imu, uint32_t elapsed)
+{
+  const float accel[] = {imu->accel_x, imu->accel_y, imu->accel_z};
+  const float gyro[] = {imu->gyro_x, imu->gyro_y, imu->gyro_z};
+  float g2 = 0.0f, gyro2 = 0.0f;
+  bool stable = bias_count == 0U || elapsed <= IMU_MAX_AGE_MS;
+  for (unsigned i = 0; i < 3U; ++i) {
+    g2 += accel[i] * accel[i];
+    gyro2 += gyro[i] * gyro[i];
+    if (bias_count != 0U && (fabsf(accel[i] - mean_accel[i]) > 400.0f ||
+        fabsf(gyro[i] - mean_gyro[i]) > 3.0f * 131.0f)) stable = false;
+  }
+  if (!stable || g2 < (0.8f * 16384.0f) * (0.8f * 16384.0f) ||
+      g2 > (1.2f * 16384.0f) * (1.2f * 16384.0f) ||
+      gyro2 > (12.0f * 131.0f) * (12.0f * 131.0f)) {
+    bias_count = 0U;
+    return;
+  }
+  ++bias_count;
+  for (unsigned i = 0; i < 3U; ++i) {
+    mean_accel[i] += (accel[i] - mean_accel[i]) / bias_count;
+    mean_gyro[i] += (gyro[i] - mean_gyro[i]) / bias_count;
+  }
+  if (bias_count != BIAS_SAMPLES) return;
+  stationary = (MPU6050_RawData){
+    .accel_x = (int16_t)lroundf(mean_accel[0]), .accel_y = (int16_t)lroundf(mean_accel[1]),
+    .accel_z = (int16_t)lroundf(mean_accel[2]), .gyro_x = (int16_t)lroundf(mean_gyro[0]),
+    .gyro_y = (int16_t)lroundf(mean_gyro[1]), .gyro_z = (int16_t)lroundf(mean_gyro[2])
+  };
+  if (needs_alignment) ImuPose_SetStillReference(&stationary);
+  SetBias();
+  state = WAIT_RADAR;
+}
+
+static bool AllowsRadarOnly(void)
+{
+  return !has_goal && target_heading == 0.0f;
+}
+
+static void UseRadarOnly(void)
+{
+  if (state == ALIGNING) {
+    ImuPose_CancelCalibration();
+    MX1919_Stop();
+  }
+  radar_only = true;
+  heading = 0.0f;
+  state = WAIT_RADAR;
+}
+
+static void ApplyPath(Path path, uint32_t now)
+{
+  if (state != DRIVING) {
+    progress_ms = now;
+    progress_remaining = remaining;
+  }
+  if (path == STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
+  else MX1919_SetDuty(path == LEFT ? 0 : TURN_OUTER_DUTY, path == RIGHT ? 0 : TURN_OUTER_DUTY);
+  previous_path = path;
+  state = DRIVING;
+}
+
+static Clearance ChooseStartup(const uint16_t *ranges, Path *path, bool *align)
+{
+  *align = false;
+  if (needs_alignment && !radar_only) {
+    Clearance straight = ShortStraightClear(ranges);
+    if (straight == CLEAR) {
+      *path = STRAIGHT;
+      *align = true;
+    }
+    if (straight != OBSTACLE || !AllowsRadarOnly()) return straight;
+  }
+  return ChoosePath(ranges, path);
+}
+
+static void CombineStationaryScans(const RpScan *scan, uint32_t now)
+{
+  memcpy(combined_scan, scan->distance_mm, sizeof(combined_scan));
+  for (unsigned k = 0; k < history_count; ++k) {
+    if (now - start_history[k].completed_ms > SCAN_MAX_AGE_MS) continue;
+    for (unsigned i = 0; i < RP_BINS; ++i) {
+      uint16_t earlier = start_history[k].distance[i];
+      if (earlier != 0U && (combined_scan[i] == 0U || earlier < combined_scan[i])) combined_scan[i] = earlier;
+    }
+  }
+  memcpy(start_history[history_next].distance, scan->distance_mm, sizeof(combined_scan));
+  start_history[history_next].completed_ms = scan->completed_ms;
+  history_next = (history_next + 1U) % START_HISTORY_FRAMES;
+  if (history_count < START_HISTORY_FRAMES) ++history_count;
+}
+
+static void CheckStartup(const RpScan *scan, uint32_t now)
+{
+  if (now - clearance_started_ms >= CLEARANCE_TIMEOUT_MS) {
+    Halt(SCAN_UNKNOWN);
+    return;
+  }
+  if (frame_id == scan->frame_id) return;
+  frame_id = scan->frame_id;
+  scan_period_ms = scan->period_ms;
+
+  Path latest_path, path;
+  bool latest_align, align;
+  Clearance latest = ChooseStartup(scan->distance_mm, &latest_path, &latest_align);
+  if (latest == OBSTACLE) {
+    Halt(BLOCKED);
+    return;
+  }
+  CombineStationaryScans(scan, now);
+  if (ChooseStartup(combined_scan, &path, &align) != CLEAR) {
+    clearance_count = 0U;
+    return;
+  }
+  if (clearance_count == 0U || clearance_path != path || clearance_align != align) {
+    clearance_path = path;
+    clearance_align = align;
+    clearance_count = 1U;
+    return;
+  }
+  if (clearance_count < CLEARANCE_FRAMES) ++clearance_count;
+  if (clearance_count < CLEARANCE_FRAMES || latest != CLEAR || latest_path != path || latest_align != align) return;
+
+  if (align) {
+    align_started_ms = now;
+    align_count = 0U;
+    ImuPose_CalibrateForwardAuto(now);
+    MX1919_SetDuty(ALIGN_DUTY, ALIGN_DUTY);
+    state = ALIGNING;
+  } else {
+    if (needs_alignment && !radar_only) UseRadarOnly();
+    ApplyPath(path, now);
+  }
+}
+
 void Avoid_Process(uint32_t now)
 {
   if (!Avoid_IsActive()) return;
   MPU6050_RawData imu;
   uint32_t age;
   bool imu_ready = MPU6050_GetSample(now, &imu, &age) && age <= IMU_MAX_AGE_MS;
-  if (!imu_ready) {
-    if (state == DRIVING || now - started_ms >= START_TIMEOUT_MS) Halt(IMU_LOST);
+  bool start_expired = now - started_ms >= START_TIMEOUT_MS;
+  const RpScan *scan = Lidar_FreshScan(now);
+  bool radar_ready = scan != NULL && now - scan->completed_ms <= SCAN_MAX_AGE_MS &&
+                     scan->period_ms <= SCAN_MAX_AGE_MS;
+  if (!radar_ready && (state == WAIT_CLEAR || state == ALIGNING || state == DRIVING)) {
+    Halt(RADAR_LOST);
     return;
   }
-  uint32_t measured_ms = now - age;
-  if ((!has_sample && (int32_t)(measured_ms - started_ms) >= 0) ||
-      (has_sample && measured_ms != sample_ms)) {
+  if (state == CALIBRATING && start_expired && AllowsRadarOnly()) UseRadarOnly();
+  if (!radar_only && !imu_ready) {
+    if (state == DRIVING || state == ALIGNING || start_expired) Halt(IMU_LOST);
+    return;
+  }
+  uint32_t measured_ms = imu_ready ? now - age : 0U;
+  if (!radar_only && ((!has_sample && (int32_t)(measured_ms - started_ms) >= 0) ||
+      (has_sample && measured_ms != sample_ms))) {
     uint32_t elapsed = has_sample ? measured_ms - sample_ms : 0U;
     sample_ms = measured_ms;
     has_sample = true;
     if (state == CALIBRATING) {
-      if (fabsf(imu.gyro_z) > 5.0f * 131.0f ||
-          (bias_count != 0U && (elapsed > IMU_MAX_AGE_MS ||
-           fabsf(imu.accel_x - bias_x) > 400.0f ||
-           fabsf(imu.accel_y - bias_y) > 400.0f))) {
-        bias_count = 0U;
-      } else {
-        ++bias_count;
-        bias_x += (imu.accel_x - bias_x) / bias_count;
-        bias_y += (imu.accel_y - bias_y) / bias_count;
-        bias_z += (imu.gyro_z - bias_z) / bias_count;
-        if (bias_count == BIAS_SAMPLES) state = WAIT_RADAR;
+      CollectBias(&imu, elapsed);
+    } else if (state == ALIGNING) {
+      if (elapsed > IMU_MAX_AGE_MS) {
+        Halt(IMU_LOST);
+        return;
+      }
+      if (align_count < ALIGN_BUFFER_SAMPLES) {
+        align_samples[align_count].imu = imu;
+        align_samples[align_count++].elapsed = elapsed;
       }
     } else if (state == DRIVING) {
       if (elapsed > IMU_MAX_AGE_MS) {
         Halt(IMU_LOST);
         return;
       }
+      ImuPose_TransformSample(&imu);
       Integrate(&imu, elapsed * 0.001f);
       if (has_goal && !CheckGoal(now)) return;
     }
   }
   if (state == CALIBRATING) {
-    if (now - started_ms >= START_TIMEOUT_MS) Halt(IMU_LOST);
+    if (start_expired) Halt(IMU_LOST);
     return;
   }
   if (state == WAIT_RADAR && has_goal && remaining <= ARRIVAL_RADIUS_M) {
     Halt(ARRIVED);
     return;
   }
-  const RpScan *scan = Lidar_FreshScan(now);
-  if (scan == NULL || now - scan->completed_ms > SCAN_MAX_AGE_MS ||
-      scan->period_ms > SCAN_MAX_AGE_MS) {
-    if (state == DRIVING || now - started_ms >= START_TIMEOUT_MS) Halt(RADAR_LOST);
+  if (!radar_ready) {
+    if (start_expired) Halt(RADAR_LOST);
     return;
+  }
+  if (state == WAIT_RADAR) {
+    state = WAIT_CLEAR;
+    clearance_started_ms = now;
+  }
+  if (state == WAIT_CLEAR) {
+    CheckStartup(scan, now);
+    return;
+  }
+  if (state == ALIGNING) {
+    Clearance straight = ShortStraightClear(scan->distance_mm);
+    if (straight != CLEAR) {
+      Halt(straight == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
+      return;
+    }
+    if (ImuPose_GetStatus(now).forward_known) {
+      needs_alignment = false;
+      SetBias();
+      /* Reproject the startup samples now that the longitudinal axis is known. */
+      for (unsigned i = 0; i < align_count; ++i) {
+        MPU6050_RawData sample = align_samples[i].imu;
+        ImuPose_TransformSample(&sample);
+        Integrate(&sample, align_samples[i].elapsed * 0.001f);
+      }
+      if (has_goal) UpdateGoal();
+    } else if (now - align_started_ms >= ALIGN_TIMEOUT_MS) {
+      if (!AllowsRadarOnly()) {
+        Halt(ALIGN_FAILED);
+        return;
+      }
+      UseRadarOnly();
+    } else {
+      return;
+    }
   }
   if (state == DRIVING && frame_id == scan->frame_id) return;
   frame_id = scan->frame_id;
+  scan_period_ms = scan->period_ms;
   Path path;
-  if (!ChoosePath(scan, &path)) {
-    Halt(BLOCKED);
+  Clearance result = ChoosePath(scan->distance_mm, &path);
+  if (result != CLEAR) {
+    Halt(result == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
     return;
   }
-  if (state != DRIVING) {
-    progress_ms = now;
-    progress_remaining = remaining;
-  }
-  MX1919_SetDuty(path == LEFT ? INNER_DUTY : STRAIGHT_DUTY,
-                 path == RIGHT ? INNER_DUTY : STRAIGHT_DUTY);
-  previous_path = path;
-  state = DRIVING;
+  ApplyPath(path, now);
 }
 
 AvoidStatus Avoid_GetStatus(void)
 {
   static const char *const names[] = {
-    "idle", "calibrating", "wait_radar", "driving", "blocked", "radar_lost", "imu_lost",
-    "arrived", "no_progress", "goal_missed"
+    "idle", "calibrating", "wait_radar", "wait_clear", "aligning", "driving", "blocked", "scan_unknown", "radar_lost", "imu_lost",
+    "align_failed", "arrived", "no_progress", "goal_missed"
   };
   return (AvoidStatus){
-    .state = names[state], .heading_deg = (int32_t)roundf(heading / RAD_PER_DEG),
+    .state = names[state], .mode = radar_only ? "radar" : (needs_alignment ? "auto" : "imu"),
+    .heading_deg = (int32_t)roundf(heading / RAD_PER_DEG),
     .target_deg = (int32_t)roundf(target_heading / RAD_PER_DEG),
     .distance_mm = (uint32_t)fminf(distance * 1000.0f, 4000000000.0f),
+    .scan_period_ms = scan_period_ms,
     .has_goal = has_goal,
     .x_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(x_m * 1000.0f, 2.0e9f))),
     .y_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(y_m * 1000.0f, 2.0e9f))),

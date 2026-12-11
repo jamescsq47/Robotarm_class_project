@@ -4,10 +4,11 @@
 #include <stdint.h>
 
 typedef struct {
-  const char *state;
+  const char *state, *mode;
   int32_t heading_deg;
   int32_t target_deg;
   uint32_t distance_mm;
+  uint32_t scan_period_ms;
   bool has_goal;
   int32_t x_mm, y_mm;
   int16_t goal_x_mm, goal_y_mm;

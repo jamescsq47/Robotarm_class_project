@@ -88,19 +88,30 @@ Command Command_Parse(char *line)
 {
   static const struct {const char *word; const char *subword; CommandKind kind;} fixed[] = {
     {"help", "", CMD_HELP}, {"ping", "", CMD_PING}, {"status", "", CMD_STATUS},
-    {"stop", "", CMD_STOP}, {"imu", "", CMD_IMU}, {"arm", "enable", CMD_ARM_ENABLE},
-    {"avoid", "stop", CMD_AVOID_STOP}, {"avoid", "status", CMD_AVOID_STATUS},
+    {"stop", "", CMD_STOP}, {"imu", "", CMD_IMU}, {"mag", "", CMD_MAG},
+    {"arm", "enable", CMD_ARM_ENABLE},
     {"arm", "disable", CMD_ARM_DISABLE}, {"arm", "reset", CMD_ARM_RESET},
     {"arm", "pick", CMD_ARM_PICK}, {"arm", "stop", CMD_ARM_STOP}, {"arm", "status", CMD_ARM_STATUS},
     {"lidar", "start", CMD_LIDAR_START}, {"lidar", "stop", CMD_LIDAR_STOP},
     {"lidar", "", CMD_LIDAR_STATUS}, {"lidar", "status", CMD_LIDAR_STATUS},
     {"lidar", "frame", CMD_LIDAR_FRAME}, {"zigbee", "", CMD_ZIGBEE_STATUS},
-    {"zigbee", "status", CMD_ZIGBEE_STATUS}
+    {"zigbee", "status", CMD_ZIGBEE_STATUS},
+    {"pi", "on", CMD_PI_ON}, {"pi", "off", CMD_PI_OFF}, {"pi", "last", CMD_PI_LAST},
+    {"avoid", "stop", CMD_AVOID_STOP}, {"avoid", "status", CMD_AVOID_STATUS},
+    {"imu", "pose", CMD_IMU_POSE}
   };
   char *first = Word(&line);
   if (*first == '\0') return (Command){.kind = CMD_EMPTY};
   if (Equal(first, "car") || Equal(first, "m")) return ParseCar(line);
   char *second = Word(&line);
+  if (Equal(first, "imu") && Equal(second, "cal")) {
+    char *mode = Word(&line);
+    if (*SkipSpace(line) == '\0') {
+      if (Equal(mode, "still")) return (Command){.kind = CMD_IMU_CAL_STILL};
+      if (Equal(mode, "forward")) return (Command){.kind = CMD_IMU_CAL_FORWARD};
+    }
+    return (Command){.kind = CMD_INVALID};
+  }
   if (Equal(first, "avoid") && Equal(second, "goto")) {
     int32_t x, y;
     if (!Number(Word(&line), 0, 10000, &x) || !Number(Word(&line), -10000, 10000, &y))

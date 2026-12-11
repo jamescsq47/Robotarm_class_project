@@ -21,7 +21,9 @@ target_sources(${PROJECT_NAME} PRIVATE
     App/Src/arm.c
     App/Src/arm_pwm.c
     App/Src/avoid.c
+    App/Src/bmm150.c
     App/Src/command.c
+    App/Src/imu_pose.c
     App/Src/lidar_link.c
     App/Src/mpu6050.c
     App/Src/mx1919.c

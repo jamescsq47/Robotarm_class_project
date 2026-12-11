@@ -1,11 +1,13 @@
 #undef NDEBUG
 #include "avoid.h"
+#include "imu_pose.h"
 #include "lidar_link.h"
 #include "mpu6050.h"
 #include "mx1919.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static RpScan scan;
@@ -38,24 +40,145 @@ static void PublishScan(void)
   scan.period_ms = 100U;
 }
 
-static void Start(int16_t target, int16_t goal_x)
+static void StepWithScan(void)
+{
+  now += 50U;
+  imu_time = now;
+  PublishScan();
+  ImuPose_Process(now);
+  Avoid_Process(now);
+}
+
+static void Prepare(MPU6050_RawData initial)
 {
   Avoid_Stop();
   MX1919_Stop();
   imu_online = scan_online = true;
   for (unsigned i = 0; i < RP_BINS; ++i) scan.distance_mm[i] = 2500;
-  imu = (MPU6050_RawData){.accel_x = 120, .accel_y = -90, .accel_z = 16384, .gyro_z = 131};
-  PublishScan();
+  imu = initial;
+  StepWithScan();
+  ImuPose_SetStillReference(&imu);
+}
+
+static void Start(int16_t target, int16_t goal_x)
+{
+  Prepare((MPU6050_RawData){.accel_z = 16384, .gyro_z = 131});
+  ImuPose_CalibrateForwardAuto(now);
+  imu.accel_x = 1400;
+  for (unsigned i = 0; i < 3U; ++i) StepWithScan();
+  imu.accel_x = 120;
+  imu.accel_y = -90;
   if (goal_x != 0) Avoid_Goto(goal_x, 0, now);
   else Avoid_Start(target, now);
-  for (unsigned i = 0; i < 20U; ++i) {
-    now += 50U;
-    imu_time = now;
-    PublishScan();
-    Avoid_Process(now);
-    if (i < 19U) assert(left == 0 && right == 0);
+  for (unsigned i = 0; i < 21U; ++i) {
+    StepWithScan();
+    if (i < 20U) assert(left == 0 && right == 0);
   }
   assert(Avoid_IsActive());
+}
+
+static void CheckAutoAlignment(void)
+{
+  const MPU6050_RawData rotated = {.accel_y = 100, .accel_z = -16384, .gyro_x = 750};
+  Prepare(rotated);
+  Avoid_Goto(2000, 0, now);
+  for (unsigned i = 0; i < 21U; ++i) {
+    StepWithScan();
+    if (i < 20U) assert(left == 0 && right == 0);
+  }
+  assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
+  imu.accel_y = -700;
+  for (unsigned i = 0; i < 3U; ++i) StepWithScan();
+  AvoidStatus status = Avoid_GetStatus();
+  assert(strcmp(status.state, "driving") == 0 && strcmp(status.mode, "imu") == 0);
+  assert(status.x_mm > 0 && status.y_mm == 0 && left == 25 && right == 25);
+
+  Prepare(rotated);
+  Avoid_Goto(2000, 0, now);
+  for (unsigned i = 0; i < 46U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "align_failed") == 0 && left == 0 && right == 0);
+
+  Prepare(rotated);
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 46U; ++i) StepWithScan();
+  status = Avoid_GetStatus();
+  assert(strcmp(status.state, "driving") == 0 && strcmp(status.mode, "radar") == 0);
+  assert(left == 25 && right == 25);
+  imu_online = false;
+  StepWithScan();
+  assert(left == 25 && right == 25);
+  scan_online = false;
+  Avoid_Process(now);
+  assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0 && left == 0 && right == 0);
+
+  Prepare(rotated);
+  scan.distance_mm[0] = 145;
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 20U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "blocked") == 0 && left == 0 && right == 0);
+
+  Prepare(rotated);
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 21U; ++i) StepWithScan();
+  assert(left == 60 && right == 60);
+  scan_online = false;
+  Avoid_Process(now);
+  assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0 && left == 0 && right == 0);
+  assert(!ImuPose_IsCalibrating());
+}
+
+static void CheckForwardSector(void)
+{
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  for (unsigned bearing = 61U; bearing < 300U; ++bearing) scan.distance_mm[bearing] = 45U;
+  scan.distance_mm[0] = 946U;
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 21U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
+
+  imu.accel_x = 800;
+  for (unsigned i = 0; i < 3U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+
+  scan.distance_mm[0] = 810U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "blocked") == 0 && left == 0 && right == 0);
+}
+
+static void CheckMissingStart(void)
+{
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 0U;
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 20U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "wait_clear") == 0);
+
+  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 2500U;
+  StepWithScan();
+  Avoid_Process(now); /* a duplicate scan cannot confirm startup */
+  assert(left == 0 && right == 0);
+
+  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 0U;
+  StepWithScan();
+  assert(left == 0 && right == 0); /* newest scan still has a gap */
+  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 2500U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
+  assert(Avoid_GetStatus().scan_period_ms == 100U);
+
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 20U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "wait_clear") == 0);
+  scan.distance_mm[0] = 145U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "blocked") == 0 && left == 0 && right == 0);
+
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  memset(scan.distance_mm, 0, sizeof(scan.distance_mm));
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 60U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "scan_unknown") == 0 && left == 0 && right == 0);
 }
 
 static float RangeToBox(float x, float y, float heading)
@@ -87,8 +210,10 @@ static void CheckBoxBypass(bool fixed_goal)
   float prev_speed = 0.0f, v = 0.0f;
   for (unsigned i = 0; i < 520U && Avoid_IsActive() && (fixed_goal || x < 3.0f); ++i) {
     for (unsigned j = 0; j < 5U; ++j) {
-      if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
-      if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
+      if (left == 0) actual_left = 0;
+      else if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
+      if (right == 0) actual_right = 0;
+      else if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
       v = .006f * (actual_left + actual_right) * .5f;
       float w = .006f * ((float)actual_right - actual_left) / .20f;
       x += .01f * v * cosf(yaw + .005f * w);
@@ -125,7 +250,7 @@ static void CheckBoxBypass(bool fixed_goal)
       PublishScan();
     }
     Avoid_Process(now);
-    if (Avoid_IsActive()) assert(left > 0 && right > 0 && left <= 25 && right <= 25);
+    if (Avoid_IsActive()) assert((left == 25 && right == 25) || (left == 0 && right == 60) || (left == 60 && right == 0));
     if (left != right) turned = true;
     if (turned && left == 25 && right == 25 && x > 2.25f) resumed = true;
   }
@@ -202,6 +327,10 @@ static void CheckDetourGraceExpires(void)
 
 int main(void)
 {
+#ifdef _MSC_VER
+  _set_error_mode(_OUT_TO_STDERR);
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
   Avoid_Init();
   Avoid_Start(0, now);
   assert(lidar_requested && left == 0 && right == 0);
@@ -229,10 +358,13 @@ int main(void)
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0);
 
   Start(-25, 0);
-  assert(left == 25 && right == 19);
+  assert(left == 60 && right == 0);
   imu_online = false;
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
+
+  Start(25, 0);
+  assert(left == 0 && right == 60);
 
   Start(0, 0);
   scan.distance_mm[0] = 145U; /* 95 mm in front of the bumper */
@@ -260,5 +392,8 @@ int main(void)
   }
   assert(strcmp(Avoid_GetStatus().state, "no_progress") == 0);
   assert(left == 0 && right == 0);
+  CheckAutoAlignment();
+  CheckForwardSector();
+  CheckMissingStart();
   return 0;
 }
