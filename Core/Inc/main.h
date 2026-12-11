@@ -105,6 +105,10 @@ void Error_Handler(void);
 #define MPU6050_SCL_GPIO_Port GPIOB
 #define MPU6050_SDA_Pin GPIO_PIN_7
 #define MPU6050_SDA_GPIO_Port GPIOB
+#define BMM150_SDA_Pin GPIO_PIN_0
+#define BMM150_SDA_GPIO_Port GPIOF
+#define BMM150_SCL_Pin GPIO_PIN_1
+#define BMM150_SCL_GPIO_Port GPIOF
 
 /* USER CODE BEGIN Private defines */
 
