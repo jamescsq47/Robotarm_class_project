@@ -63,8 +63,6 @@ void Error_Handler(void);
 #define BOARD_HSE_OUT_GPIO_Port GPIOH
 #define ARM_P1_SIG_Pin GPIO_PIN_0
 #define ARM_P1_SIG_GPIO_Port GPIOC
-#define ARM_P6_SIG_Pin GPIO_PIN_1
-#define ARM_P6_SIG_GPIO_Port GPIOC
 #define ARM_P2_SIG_Pin GPIO_PIN_3
 #define ARM_P2_SIG_GPIO_Port GPIOC
 #define MX1919_RIGHT_IN2_IN4_Pin GPIO_PIN_1
@@ -105,10 +103,8 @@ void Error_Handler(void);
 #define MPU6050_SCL_GPIO_Port GPIOB
 #define MPU6050_SDA_Pin GPIO_PIN_7
 #define MPU6050_SDA_GPIO_Port GPIOB
-#define BMM150_SDA_Pin GPIO_PIN_0
-#define BMM150_SDA_GPIO_Port GPIOF
-#define BMM150_SCL_Pin GPIO_PIN_1
-#define BMM150_SCL_GPIO_Port GPIOF
+#define ARM_P6_SIG_Pin GPIO_PIN_1
+#define ARM_P6_SIG_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
 

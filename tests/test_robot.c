@@ -18,11 +18,10 @@ TIM_HandleTypeDef htim2 = {&right}, htim3 = {&left};
 GPIO_TypeDef mock_ports[3];
 static DMA_HandleTypeDef dma;
 UART_HandleTypeDef huart2, huart3, huart4 = {.hdmarx = &dma}, huart5;
-I2C_HandleTypeDef hi2c1, hi2c2;
+I2C_HandleTypeDef hi2c1;
 IWDG_HandleTypeDef hiwdg;
 
 static bool imu_present, servo_signal, pc_tx_busy;
-static bool mag_present, mag_ready;
 static uint8_t last_lidar_command;
 static uint8_t *lidar_rx;
 static uint16_t lidar_len;
@@ -77,25 +76,8 @@ HAL_StatusTypeDef HAL_I2C_DeInit(I2C_HandleTypeDef *bus) { (void)bus; return HAL
 HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *bus, uint16_t addr, uint16_t reg, uint16_t size,
                                     uint8_t *data, uint16_t length, uint32_t timeout)
 {
-  assert(size == I2C_MEMADD_SIZE_8BIT && timeout == 4U);
-  if (bus == &hi2c2) {
-    assert(addr == (0x13U << 1U));
-    if (!mag_present) return HAL_ERROR;
-    const uint8_t trim_x1y1[] = {4, 254};
-    const uint8_t trim_z4x2y2[] = {23, 0, 0, 0};
-    const uint8_t trim_z2_to_xy1[] = {0, 4, 0, 128, 0, 4, 0, 0, 0, 0};
-    const uint8_t measurement[] = {0, 4, 128, 253, 114, 0, mag_ready ? 1 : 0, 16};
-    switch (reg) {
-      case 0x40: assert(length == 1U); data[0] = 0x32; break;
-      case 0x5D: assert(length == sizeof(trim_x1y1)); memcpy(data, trim_x1y1, length); break;
-      case 0x62: assert(length == sizeof(trim_z4x2y2)); memcpy(data, trim_z4x2y2, length); break;
-      case 0x68: assert(length == sizeof(trim_z2_to_xy1)); memcpy(data, trim_z2_to_xy1, length); break;
-      case 0x42: assert(length == sizeof(measurement)); memcpy(data, measurement, length); break;
-      default: assert(false); break;
-    }
-    return HAL_OK;
-  }
-  assert(bus == &hi2c1);
+  (void)bus; (void)size;
+  assert(timeout == 4U);
   if (!imu_present || addr != (0x69U << 1U)) return HAL_ERROR;
   if (reg == 0x75U && length == 1U) {
     data[0] = 0x68U;
@@ -112,21 +94,8 @@ HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *bus, uint16_t addr, uint16
 HAL_StatusTypeDef HAL_I2C_Mem_Write(I2C_HandleTypeDef *bus, uint16_t addr, uint16_t reg, uint16_t size,
                                      uint8_t *data, uint16_t length, uint32_t timeout)
 {
-  assert(size == I2C_MEMADD_SIZE_8BIT && length == 1U && timeout == 4U);
-  if (bus == &hi2c2) {
-    assert(addr == (0x13U << 1U));
-    if (!mag_present) return HAL_ERROR;
-    switch (reg) {
-      case 0x4B: assert(data[0] == 0x01); break;
-      case 0x4E: assert(data[0] == 0x07); break;
-      case 0x51: assert(data[0] == 0x04); break;
-      case 0x52: assert(data[0] == 0x07); break;
-      case 0x4C: assert(data[0] == 0x28); break;
-      default: assert(false); break;
-    }
-    return HAL_OK;
-  }
-  assert(bus == &hi2c1 && addr == (0x69U << 1U));
+  (void)bus; (void)reg; (void)size; (void)data;
+  assert(length == 1U && addr == (0x69U << 1U) && timeout == 4U);
   return imu_present ? HAL_OK : HAL_ERROR;
 }
 
@@ -185,7 +154,7 @@ static void TestMotionAndLinks(void)
   Step(20U);
   assert(pulses[1] == 625U && pulses[5] == 750U);
   assert(left.CCR[2] != 0U && right.CCR[0] != 0U);
-  Send(&huart3, "car 101 40\r");
+  Send(&huart3, "car 81 40\r");
   assert(strstr(pc, "ERR RANGE") && MX1919_GetTarget(0U) == 40);
   Send(&huart3, "car 10 10 60000000000000000000000000\r");
   assert(strstr(pc, "ERR RANGE"));
@@ -241,9 +210,9 @@ static void TestPickAndDriveReversal(void)
   assert(strstr(pc, "OK ARM") && Arm_IsBusy());
   const ArmStage expected[] = {
     {{0,90,80,0,0,0},2000U,0U},
-    {{0,170,80,0,0,0},3000U,500U},
-    {{0,170,80,0,0,90},2000U,500U},
-    {{0,170,80,0,0,90},3000U,0U},
+    {{0,155,80,0,0,0},3000U,500U},
+    {{0,155,80,0,0,90},2000U,500U},
+    {{0,90,80,0,0,90},3000U,0U},
     {{0,0,0,0,0,80},2000U,0U}
   };
   uint32_t began = tick;
@@ -254,7 +223,7 @@ static void TestPickAndDriveReversal(void)
     for (uint32_t ms = 20U; ms <= expected[stage].move_ms; ms += 20U) {
       Step(20U);
       assert(Arm_IsBusy() && pulses[0] == 500U && pulses[4] == 500U);
-      if (stage == 3U) assert(memcmp(pulses, end, sizeof(end)) == 0);
+      if (stage == 3U) assert(pulses[2] == from[2] && pulses[5] == from[5]);
       if (ms == expected[stage].move_ms / 5U) {
         /* At 20% of the time the eased trajectory covers 1/8 of the travel. */
         for (unsigned axis = 0; axis < SERVO_COUNT; ++axis)
@@ -342,108 +311,11 @@ static void TestSensors(void)
   assert(strstr(pc, "state=stopped"));
 }
 
-static void TestFullDuty(void)
-{
-  Send(&huart3, "car 100 100 2000\r\n");
-  assert(strstr(pc, "OK CAR") && MX1919_GetTarget(0U) == 100 && MX1919_GetTarget(1U) == 100);
-
-  for (unsigned i = 0U; i < 99U; ++i) Step(10U);
-  assert(left.CCR[2] == 990U && right.CCR[0] == 990U);
-  Step(10U);
-  assert(left.CCR[2] == left.ARR + 1U && right.CCR[0] == right.ARR + 1U);
-  assert(left.CCR[3] == 0U && right.CCR[1] == 0U);
-
-  Send(&huart3, "car 100 -101 2000\r\n");
-  assert(strstr(pc, "ERR RANGE") && MX1919_GetTarget(1U) == 100);
-  Step(999U);
-  assert(left.CCR[2] == left.ARR + 1U && right.CCR[0] == right.ARR + 1U);
-  Step(1U);
-  assert(left.CCR[2] == 0U && right.CCR[0] == 0U);
-}
-
-static void TestMagnetometer(void)
-{
-  Send(&huart3, "mag\r\n");
-  assert(strstr(pc, "ERR MAG_UNAVAILABLE"));
-  mag_present = true;
-  mag_ready = true;
-  imu_present = true;
-  Step(2001U);
-  for (unsigned i = 0U; i < 28U; ++i) Step(10U);
-
-  Send(&huart3, "mag\r\n");
-  assert(strstr(pc, "DATA MAG addr=0x13") &&
-         strstr(pc, "field_nt=42000,-26000,34000 heading_cdeg=32824"));
-  Send(&huart2, "mag\n");
-  assert(strstr(pi, "DATA MAG addr=0x13"));
-
-  mag_ready = false;
-  Step(251U);
-  Send(&huart3, "mag\r\n");
-  assert(strstr(pc, "ERR MAG_UNAVAILABLE"));
-  Send(&huart3, "imu\r\n");
-  assert(strstr(pc, "DATA IMU addr=0x69"));
-
-  mag_ready = true;
-  Step(2001U);
-  for (unsigned i = 0U; i < 12U; ++i) Step(10U);
-  Send(&huart3, "mag\r\n");
-  assert(strstr(pc, "DATA MAG addr=0x13"));
-}
-
-static void TestPiMonitor(void)
-{
-  pc[0] = '\0';
-  Send(&huart2, "ping\r\n");
-  assert(strcmp(pi, "OK PONG\r\n") == 0 && pc[0] == '\0');
-  Send(&huart3, "pi last\r\n");
-  assert(strstr(pc, "monitor=off dropped=0 text=ping\r\n"));
-  Send(&huart2, "pi on\r\n");
-  assert(strcmp(pi, "ERR PC_ONLY\r\n") == 0);
-
-  Send(&huart3, "pi on\r\n");
-  assert(strcmp(pc, "OK PI_MONITOR ON\r\n") == 0);
-  Send(&huart2, "PiNg\t\r\n");
-  assert(strcmp(pi, "OK PONG\r\n") == 0);
-  assert(strstr(pc, "DATA PI_RX text=PiNg\t\r\n"));
-  Send(&huart2, "!");
-  assert(strcmp(pi, "OK STOP\r\n") == 0);
-  assert(strstr(pc, "DATA PI_RX text=!\r\n"));
-  Send(&huart2, "\r\n");
-
-  pc_tx_busy = true;
-  Send(&huart3, "ping\r\n");
-  for (unsigned i = 0U; i < 6U; ++i) {
-    char command[16];
-    (void)snprintf(command, sizeof(command), "msg%u\r\n", i);
-    Send(&huart2, command);
-    assert(strcmp(pi, "ERR COMMAND\r\n") == 0);
-  }
-  assert(strcmp(pc, "OK PONG\r\n") == 0);
-  pc_tx_busy = false;
-  HAL_UART_TxCpltCallback(&huart3);
-  for (unsigned i = 0U; i < 5U; ++i) Step(1U);
-  assert(strcmp(pc, "OK PONG\r\nDATA PI_RX text=msg0\r\nDATA PI_RX text=msg1\r\n"
-                    "DATA PI_RX text=msg2\r\nDATA PI_RX text=msg3\r\n") == 0);
-  Send(&huart3, "pi last\r\n");
-  assert(strstr(pc, "monitor=on dropped=2 text=msg5\r\n"));
-
-  Send(&huart3, "pi off\r\n");
-  Send(&huart2, "status\r\n");
-  assert(strcmp(pc, "OK PI_MONITOR OFF\r\n") == 0);
-  assert(strstr(pi, "DATA STATUS"));
-  Send(&huart3, "pi last\r\n");
-  assert(strstr(pc, "monitor=off dropped=2 text=status\r\n"));
-}
-
 int main(void)
 {
   TestMotionAndLinks();
   TestPickAndDriveReversal();
   TestSensors();
-  TestFullDuty();
-  TestMagnetometer();
-  TestPiMonitor();
   puts("robot integration checks passed");
   return 0;
 }

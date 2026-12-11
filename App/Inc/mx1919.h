@@ -5,7 +5,7 @@
 
 /* A=left side, B=right side. Percentages are PWM, not measured RPM.
    Each module's two motor channels share the two side input signals. */
-#define MX1919_MAX_DUTY_PERCENT 100
+#define MX1919_MAX_DUTY_PERCENT 80
 #define MX1919_SERVICE_PERIOD_MS 10U
 #define MX1919_REVERSAL_DELAY_MS 500U
 #define MX1919_PWM_FREQUENCY_HZ 1000U

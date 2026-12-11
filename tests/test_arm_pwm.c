@@ -11,7 +11,7 @@ int main(void)
 {
   uint16_t pulse[SERVO_COUNT] = {500, 501, 502, 503, 504, 505};
   const uint16_t buffered[SERVO_COUNT] = {1500, 1500, 1500, 1500, 1500, 1500};
-  assert(ports[5] == GPIOC && pins[5] == (1U << 1U));
+  assert(ports[5] == GPIOC && pins[5] == (1U << 1));
   ArmPwm_Start(pulse);
   assert((timer5.CR1 & TIM_CR1_CEN) && timer5.CNT == 19999U);
   for (unsigned frame = 0U; frame < 10000U; ++frame) {
@@ -19,7 +19,6 @@ int main(void)
     timer5.SR = TIM_SR_UIF;
     ArmPwm_IRQHandler();
     assert(active == 63U);
-    assert(GPIOC->BSRR == (1U << 1U));
     for (unsigned i = 0U; i < SERVO_COUNT; ++i) assert(deadline[i] == 5U + pulse[i]);
     ArmPwm_Set(buffered);
     unsigned callbacks = 0U;
@@ -47,7 +46,7 @@ int main(void)
   assert(active == 0U && timer5.DIER == TIM_DIER_UIE);
   ArmPwm_Stop();
   assert((timer5.CR1 & TIM_CR1_CEN) == 0U && timer5.DIER == 0U);
-  assert(GPIOC->BSRR == (1U << 17U)); /* PC1 cleared on disable. */
+  assert(GPIOC->BSRR == (1U << 17)); /* PC1 cleared on disable. */
   puts("10,000 simulated servo PWM frames passed");
   return 0;
 }

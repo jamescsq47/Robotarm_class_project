@@ -19,9 +19,6 @@ endfunction()
 add_robot_test(test_robot
     test_robot.c ../App/Src/robot_app.c ../App/Src/serial_link.c ../App/Src/arm.c
     ../App/Src/command.c ../App/Src/mx1919.c ../Core/Src/servo_motion.c
-    ../App/Src/lidar_link.c ../App/Src/rplidar_protocol.c ../App/Src/mpu6050.c ../App/Src/bmm150.c)
-if(NOT MSVC)
-    target_link_libraries(test_robot PRIVATE m)
-endif()
+    ../App/Src/lidar_link.c ../App/Src/rplidar_protocol.c ../App/Src/mpu6050.c)
 add_robot_test(test_lidar_protocol test_lidar_protocol.c ../App/Src/rplidar_protocol.c)
 add_robot_test(test_arm_pwm test_arm_pwm.c)
