@@ -136,6 +136,7 @@ void RpScan_Invalidate(RpScan *scan)
 static void BeginFrame(RpScan *s, uint32_t now)
 {
   memset(s->building, 0, sizeof(s->building));
+  memset(s->building_sampled, 0, sizeof(s->building_sampled));
   s->building_points = 0U;
   s->building_valid = 0U;
   s->building_minimum = 0U;
@@ -150,6 +151,7 @@ void RpScan_Add(RpScan *s, const RpPoint *point, uint32_t now)
     if (s->synchronized)
     {
       memcpy(s->distance_mm, s->building, sizeof(s->distance_mm));
+      memcpy(s->sampled, s->building_sampled, sizeof(s->sampled));
       s->points = s->building_points;
       s->valid = s->building_valid;
       s->minimum_mm = s->building_minimum;
@@ -171,10 +173,12 @@ void RpScan_Add(RpScan *s, const RpPoint *point, uint32_t now)
   }
   if (!s->synchronized) return; /* ignore a partial rotation at connection */
   ++s->building_points;
-  uint16_t mm = point->distance_q2 / 4U;
-  if (mm == 0U || point->angle_q6 >= 360U * 64U) return;
-  ++s->building_valid;
+  if (point->angle_q6 >= 360U * 64U) return;
   uint16_t degree = point->angle_q6 / 64U;
+  s->building_sampled[degree] = 1U;
+  uint16_t mm = point->distance_q2 / 4U;
+  if (mm == 0U) return;
+  ++s->building_valid;
   if (s->building[degree] == 0U || mm < s->building[degree])
     s->building[degree] = mm;
   if (s->building_minimum == 0U || mm < s->building_minimum)

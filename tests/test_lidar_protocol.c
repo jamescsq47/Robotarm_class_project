@@ -72,11 +72,16 @@ int main(void)
   assert(scan.points==4 && scan.valid==3);
   assert(scan.distance_mm[0]==500 && scan.distance_mm[359]==300);
   assert(scan.distance_mm[90]==0 && scan.minimum_mm==300);
+  assert(scan.sampled[0] && scan.sampled[359]);
+  assert(scan.sampled[90] && !scan.sampled[91]);
   assert(RpScan_SectorMinimum(&scan,0,15)==300);
   assert(RpScan_SectorMinimum(&scan,90,15)==0);
   assert(scan.sector_mm[0]==500 && scan.sector_mm[11]==300);
+  RpScan_Add(&scan,&p,300);
+  assert(scan.sampled[0] && !scan.sampled[90] && !scan.sampled[359]);
   RpScan_Invalidate(&scan);
   assert(!scan.available && RpScan_SectorMinimum(&scan,0,15)==0);
+  assert(!scan.sampled[0]);
   RpScan_Init(&scan);
   p.start=1; RpScan_Add(&scan,&p,UINT32_MAX-49U);
   RpScan_Add(&scan,&p,50);

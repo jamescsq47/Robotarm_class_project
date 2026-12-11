@@ -55,6 +55,7 @@ static void Prepare(MPU6050_RawData initial)
   MX1919_Stop();
   imu_online = scan_online = true;
   for (unsigned i = 0; i < RP_BINS; ++i) scan.distance_mm[i] = 2500;
+  memset(scan.sampled, 0, sizeof(scan.sampled));
   imu = initial;
   StepWithScan();
   ImuPose_SetStillReference(&imu);
@@ -179,6 +180,27 @@ static void CheckMissingStart(void)
   Avoid_Start(0, now);
   for (unsigned i = 0; i < 60U; ++i) StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "scan_unknown") == 0 && left == 0 && right == 0);
+}
+
+static void CheckScannedWithoutReturns(void)
+{
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  memset(scan.distance_mm, 0, sizeof(scan.distance_mm));
+  for (unsigned bearing = 0U; bearing < RP_BINS; ++bearing) {
+    if (bearing <= 60U || bearing >= 300U) scan.sampled[bearing] = 1U;
+  }
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 20U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "wait_clear") == 0 && left == 0 && right == 0);
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
+  imu.accel_x = 800;
+  for (unsigned i = 0; i < 3U; ++i) StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+
+  scan.distance_mm[0] = 145U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "blocked") == 0 && left == 0 && right == 0);
 }
 
 static float RangeToBox(float x, float y, float heading)
@@ -395,5 +417,6 @@ int main(void)
   CheckAutoAlignment();
   CheckForwardSector();
   CheckMissingStart();
+  CheckScannedWithoutReturns();
   return 0;
 }

@@ -4,7 +4,6 @@
 #include "mpu6050.h"
 #include "mx1919.h"
 #include <math.h>
-#include <string.h>
 
 #define RAD_PER_DEG 0.01745329252f
 #define HALF_LENGTH_MM 125.0f
@@ -34,6 +33,7 @@
 #define SCAN_CENTER 180U
 #define FRONT_HALF_DEG 90U
 #define STRAIGHT_SCAN_HALF_DEG 60U
+#define NO_RETURN_LOOKAHEAD_MM 1500U
 #define ARRIVAL_RADIUS_M 0.12f
 #define MIN_STRAIGHT_PREVIEW_MM 150.0f
 #define PROGRESS_PERIOD_MS 5000U
@@ -48,6 +48,10 @@ typedef enum {
 } State;
 typedef enum { STRAIGHT, LEFT, RIGHT, PATH_COUNT } Path;
 typedef enum { CLEAR, UNKNOWN, OBSTACLE } Clearance;
+typedef struct {
+  const uint16_t *distance_mm;
+  const uint8_t *sampled;
+} PathRanges;
 
 /* For each path and bearing, the farthest point reached by the safety
  * envelope. A separate limit for the starting footprint identifies newly
@@ -135,12 +139,21 @@ void Avoid_Init(void)
   }
 }
 
-static uint16_t ReadRay(const uint16_t *ranges, unsigned ray)
+static uint16_t PlanningRange(PathRanges ranges, unsigned bin)
 {
-  return ranges[(ray + RP_BINS - SCAN_CENTER) % RP_BINS];
+  uint16_t distance_mm = ranges.distance_mm[bin];
+  /* A reported zero supports only local lookahead. Keep the raw scan intact. */
+  if (distance_mm == 0U && ranges.sampled != NULL && ranges.sampled[bin])
+    return NO_RETURN_LOOKAHEAD_MM;
+  return distance_mm;
 }
 
-static Clearance CheckPath(Path path, const uint16_t *ranges, uint16_t *space, float straight_preview)
+static uint16_t ReadRay(PathRanges ranges, unsigned ray)
+{
+  return PlanningRange(ranges, (ray + RP_BINS - SCAN_CENTER) % RP_BINS);
+}
+
+static Clearance CheckPath(Path path, PathRanges ranges, uint16_t *space, float straight_preview)
 {
   *space = UINT16_MAX;
   bool missing = false;
@@ -161,8 +174,7 @@ static Clearance CheckPath(Path path, const uint16_t *ranges, uint16_t *space, f
     if (measured != 0U && measured <= reach) return OBSTACLE;
     if (reach <= start_limit[i]) continue;
     if (measured == 0U) {
-      /* Bridge only a few missing one-degree bins with valid measurements
-       * on both sides. An unsupported direction remains unknown. */
+      /* A small gap can borrow the bounded clearance on either side. */
       unsigned left = i, right = i;
       while (left > first && i - left < 3U && ReadRay(ranges, left) == 0U) --left;
       while (right + 1U < end && right - i < 3U && ReadRay(ranges, right) == 0U) ++right;
@@ -179,14 +191,14 @@ static Clearance CheckPath(Path path, const uint16_t *ranges, uint16_t *space, f
   return missing ? UNKNOWN : CLEAR;
 }
 
-static Clearance PathClear(Path path, const uint16_t *ranges, uint16_t *space)
+static Clearance PathClear(Path path, PathRanges ranges, uint16_t *space)
 {
   float preview = has_goal && !needs_alignment ? fmaxf(remaining * 1000.0f, MIN_STRAIGHT_PREVIEW_MM)
                                                : STRAIGHT_LOOKAHEAD_MM;
   return CheckPath(path, ranges, space, preview);
 }
 
-static Clearance ShortStraightClear(const uint16_t *ranges)
+static Clearance ShortStraightClear(PathRanges ranges)
 {
   uint16_t space;
   return CheckPath(STRAIGHT, ranges, &space, SHORT_STRAIGHT_LOOKAHEAD_MM);
@@ -200,7 +212,7 @@ static float Wrap(float radians)
   return radians;
 }
 
-static Clearance ChoosePath(const uint16_t *ranges, Path *chosen)
+static Clearance ChoosePath(PathRanges ranges, Path *chosen)
 {
   float error = Wrap(target_heading - heading) / RAD_PER_DEG;
   float best = -100000.0f;
@@ -435,7 +447,7 @@ static void ApplyPath(Path path, uint32_t now)
   state = DRIVING;
 }
 
-static Clearance ChooseStartup(const uint16_t *ranges, Path *path, bool *align)
+static Clearance ChooseStartup(PathRanges ranges, Path *path, bool *align)
 {
   *align = false;
   if (needs_alignment && !radar_only) {
@@ -449,9 +461,9 @@ static Clearance ChooseStartup(const uint16_t *ranges, Path *path, bool *align)
   return ChoosePath(ranges, path);
 }
 
-static void CombineStationaryScans(const RpScan *scan, uint32_t now)
+static void CombineStationaryScans(PathRanges ranges, uint32_t completed_ms, uint32_t now)
 {
-  memcpy(combined_scan, scan->distance_mm, sizeof(combined_scan));
+  for (unsigned i = 0; i < RP_BINS; ++i) combined_scan[i] = PlanningRange(ranges, i);
   for (unsigned k = 0; k < history_count; ++k) {
     if (now - start_history[k].completed_ms > SCAN_MAX_AGE_MS) continue;
     for (unsigned i = 0; i < RP_BINS; ++i) {
@@ -459,8 +471,8 @@ static void CombineStationaryScans(const RpScan *scan, uint32_t now)
       if (earlier != 0U && (combined_scan[i] == 0U || earlier < combined_scan[i])) combined_scan[i] = earlier;
     }
   }
-  memcpy(start_history[history_next].distance, scan->distance_mm, sizeof(combined_scan));
-  start_history[history_next].completed_ms = scan->completed_ms;
+  for (unsigned i = 0; i < RP_BINS; ++i) start_history[history_next].distance[i] = PlanningRange(ranges, i);
+  start_history[history_next].completed_ms = completed_ms;
   history_next = (history_next + 1U) % START_HISTORY_FRAMES;
   if (history_count < START_HISTORY_FRAMES) ++history_count;
 }
@@ -477,13 +489,14 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
 
   Path latest_path, path;
   bool latest_align, align;
-  Clearance latest = ChooseStartup(scan->distance_mm, &latest_path, &latest_align);
+  PathRanges ranges = {scan->distance_mm, scan->sampled};
+  Clearance latest = ChooseStartup(ranges, &latest_path, &latest_align);
   if (latest == OBSTACLE) {
     Halt(BLOCKED);
     return;
   }
-  CombineStationaryScans(scan, now);
-  if (ChooseStartup(combined_scan, &path, &align) != CLEAR) {
+  CombineStationaryScans(ranges, scan->completed_ms, now);
+  if (ChooseStartup((PathRanges){.distance_mm = combined_scan}, &path, &align) != CLEAR) {
     clearance_count = 0U;
     return;
   }
@@ -575,7 +588,7 @@ void Avoid_Process(uint32_t now)
     return;
   }
   if (state == ALIGNING) {
-    Clearance straight = ShortStraightClear(scan->distance_mm);
+    Clearance straight = ShortStraightClear((PathRanges){scan->distance_mm, scan->sampled});
     if (straight != CLEAR) {
       Halt(straight == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
       return;
@@ -604,7 +617,7 @@ void Avoid_Process(uint32_t now)
   frame_id = scan->frame_id;
   scan_period_ms = scan->period_ms;
   Path path;
-  Clearance result = ChoosePath(scan->distance_mm, &path);
+  Clearance result = ChoosePath((PathRanges){scan->distance_mm, scan->sampled}, &path);
   if (result != CLEAR) {
     Halt(result == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
     return;

@@ -45,6 +45,8 @@ typedef struct {
 typedef struct {
   uint16_t building[RP_BINS];
   uint16_t distance_mm[RP_BINS];
+  uint8_t building_sampled[RP_BINS];
+  uint8_t sampled[RP_BINS]; /* A node was received, including zero-distance nodes. */
   uint16_t sector_mm[12];
   uint16_t minimum_mm;
   uint16_t minimum_angle_q6;
