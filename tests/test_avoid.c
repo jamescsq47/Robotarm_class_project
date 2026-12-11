@@ -126,13 +126,22 @@ static void CheckAutoAlignment(void)
   Avoid_Process(now);
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0 && left == 0 && right == 0);
   assert(!ImuPose_IsCalibrating());
+
+  Prepare(rotated);
+  Avoid_Start(0, now);
+  for (unsigned i = 0; i < 21U; ++i) StepWithScan();
+  assert(left == 60 && right == 60);
+  scan.distance_mm[0] = 300U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && strcmp(Avoid_GetStatus().mode, "radar") == 0);
+  assert((left == 0 && right == 60) || (left == 60 && right == 0));
 }
 
 static void CheckForwardSector(void)
 {
   Prepare((MPU6050_RawData){.accel_z = 16384});
   for (unsigned bearing = 61U; bearing < 300U; ++bearing) scan.distance_mm[bearing] = 45U;
-  scan.distance_mm[0] = 946U;
+  scan.distance_mm[0] = 1000U;
   Avoid_Start(0, now);
   for (unsigned i = 0; i < 21U; ++i) StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
@@ -143,7 +152,28 @@ static void CheckForwardSector(void)
 
   scan.distance_mm[0] = 810U;
   StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+
+  scan.distance_mm[0] = 145U;
+  StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "blocked") == 0 && left == 0 && right == 0);
+}
+
+static void CheckNearObstacleTurns(void)
+{
+  Start(0, 0);
+  scan.distance_mm[0] = 320U;
+  StepWithScan();
+  assert(left == 25 && right == 25);
+
+  scan.distance_mm[8] = 300U;
+  StepWithScan();
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0);
+  assert((left == 0 && right == 60) || (left == 60 && right == 0));
+
+  scan.distance_mm[8] = 1000U;
+  StepWithScan();
+  assert(left == 25 && right == 25);
 }
 
 static void CheckMissingStart(void)
@@ -276,6 +306,9 @@ static void CheckBoxBypass(bool fixed_goal)
     if (left != right) turned = true;
     if (turned && left == 25 && right == 25 && x > 2.25f) resumed = true;
   }
+  if (!turned || !resumed)
+    fprintf(stderr, "box bypass: state=%s sim=(%.3f,%.3f) yaw=%.3f turned=%d resumed=%d\n",
+            Avoid_GetStatus().state, x, y, yaw, turned, resumed);
   assert(turned && resumed);
   if (fixed_goal) {
     AvoidStatus result = Avoid_GetStatus();
@@ -335,7 +368,7 @@ static void CheckMovingAwayStops(void)
 static void CheckDetourGraceExpires(void)
 {
   Start(0, 2000);
-  scan.distance_mm[0] = 800U; /* Straight preview is blocked, both arcs fit. */
+  scan.distance_mm[0] = 300U; /* Straight preview is blocked, both arcs fit. */
   for (unsigned i = 0; i < 200U; ++i) {
     now += 50U;
     imu_time = now;
@@ -416,6 +449,7 @@ int main(void)
   assert(left == 0 && right == 0);
   CheckAutoAlignment();
   CheckForwardSector();
+  CheckNearObstacleTurns();
   CheckMissingStart();
   CheckScannedWithoutReturns();
   return 0;

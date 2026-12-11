@@ -12,11 +12,12 @@
 #define SAFETY_MM 100.0f
 /* Covers discrete poses and the 1-degree radar binning in the local corridor. */
 #define GEOMETRY_MARGIN_MM 20.0f
-#define STRAIGHT_LOOKAHEAD_MM 900U
-#define SHORT_STRAIGHT_LOOKAHEAD_MM 650U
+#define TURN_GEOMETRY_MARGIN_MM 5.0f
+#define STRAIGHT_LOOKAHEAD_MM 135U
 #define PATH_STEP_MM 15U
 #define WHEEL_TRACK_MM 200.0f
-#define TURN_CHECK_DEG 45U
+#define TURN_CHECK_DEG 12U
+#define REJOIN_CHECK_DEG 90U
 #define TURN_STEP_DEG 3U
 #define SCAN_MAX_AGE_MS 250U
 #define IMU_MAX_AGE_MS 150U
@@ -35,7 +36,6 @@
 #define STRAIGHT_SCAN_HALF_DEG 60U
 #define NO_RETURN_LOOKAHEAD_MM 1500U
 #define ARRIVAL_RADIUS_M 0.12f
-#define MIN_STRAIGHT_PREVIEW_MM 150.0f
 #define PROGRESS_PERIOD_MS 5000U
 #define DETOUR_GRACE_MS 5000U
 #define MIN_PROGRESS_M 0.025f
@@ -57,9 +57,10 @@ typedef struct {
  * envelope. A separate limit for the starting footprint identifies newly
  * swept space, where the scan must provide evidence of clearance. */
 static uint16_t start_limit[RP_BINS], limit[PATH_COUNT][RP_BINS];
+static uint16_t rejoin_limit[2][RP_BINS];
 static float ray_cos[RP_BINS], ray_sin[RP_BINS];
 static State state;
-static Path previous_path;
+static Path previous_path, bypass_path;
 static uint32_t started_ms, sample_ms, frame_id, scan_period_ms;
 static uint32_t clearance_started_ms;
 static unsigned clearance_count, history_count, history_next;
@@ -84,13 +85,15 @@ static float x_m, y_m, remaining, travel_limit, progress_remaining;
 static bool detour_grace;
 static uint32_t progress_ms;
 
-static uint16_t RayLimit(float px, float py, float dx, float dy)
+static uint16_t RayLimit(float px, float py, float dx, float dy, float clearance)
 {
-  const float half_x = HALF_LENGTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM;
-  const float half_y = HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM;
+  /* Clip the expanded corners along their diagonals. This still encloses
+   * the rounded clearance around the body without requiring square corners. */
+  const float diagonal = HALF_LENGTH_MM + HALF_WIDTH_MM + clearance * 1.41421356f;
+  const float half[] = {HALF_LENGTH_MM + clearance, HALF_WIDTH_MM + clearance, diagonal, diagonal};
+  const float origin[] = {px, py, px + py, px - py}, ray[] = {dx, dy, dx + dy, dx - dy};
   float enter = 0.0f, exit = 2000.0f;
-  const float origin[] = {px, py}, ray[] = {dx, dy}, half[] = {half_x, half_y};
-  for (unsigned i = 0; i < 2U; ++i) {
+  for (unsigned i = 0; i < 4U; ++i) {
     if (fabsf(ray[i]) < 0.00001f) {
       if (fabsf(origin[i]) > half[i]) return 0U;
       continue;
@@ -103,37 +106,42 @@ static uint16_t RayLimit(float px, float py, float dx, float dy)
   return enter <= exit ? (uint16_t)(exit + 1.0f) : 0U;
 }
 
-static void IncludeFootprint(Path path, float x, float y, float pose_heading)
+static void IncludeFootprint(uint16_t *envelope, float x, float y, float pose_heading, float clearance)
 {
   float c = cosf(pose_heading), s = sinf(pose_heading), rx = LIDAR_FORWARD_MM - x;
   for (unsigned i = 0; i < RP_BINS; ++i) {
     float dx = c * ray_cos[i] + s * ray_sin[i];
     float dy = -s * ray_cos[i] + c * ray_sin[i];
-    uint16_t reach = RayLimit(c * rx - s * y, -s * rx - c * y, dx, dy);
-    if (reach > limit[path][i]) limit[path][i] = reach;
+    uint16_t reach = RayLimit(c * rx - s * y, -s * rx - c * y, dx, dy, clearance);
+    if (reach > envelope[i]) envelope[i] = reach;
   }
 }
 
 void Avoid_Init(void)
 {
+  const float straight_clearance = SAFETY_MM + GEOMETRY_MARGIN_MM;
+  const float turn_clearance = SAFETY_MM + TURN_GEOMETRY_MARGIN_MM;
   for (unsigned i = 0; i < RP_BINS; ++i) {
     /* RPLIDAR C1 bearings increase clockwise. Chassis +y points left. */
     float angle = ((float)SCAN_CENTER - (float)i) * RAD_PER_DEG;
     ray_cos[i] = cosf(angle);
     ray_sin[i] = sinf(angle);
-    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, ray_cos[i], ray_sin[i]);
+    start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, ray_cos[i], ray_sin[i], turn_clearance);
     for (unsigned path = 0; path < PATH_COUNT; ++path) limit[path][i] = start_limit[i];
+    for (Path path = LEFT; path <= RIGHT; ++path) rejoin_limit[path - LEFT][i] = start_limit[i];
   }
   for (unsigned travel = PATH_STEP_MM; travel <= STRAIGHT_LOOKAHEAD_MM; travel += PATH_STEP_MM) {
-    IncludeFootprint(STRAIGHT, (float)travel, 0.0f, 0.0f);
+    IncludeFootprint(limit[STRAIGHT], (float)travel, 0.0f, 0.0f, straight_clearance);
   }
   for (Path path = LEFT; path <= RIGHT; ++path) {
     /* The inside wheel coasts. Cover the nominal pivot and a wider sweep. */
-    for (unsigned angle = TURN_STEP_DEG; angle <= TURN_CHECK_DEG; angle += TURN_STEP_DEG) {
+    for (unsigned angle = TURN_STEP_DEG; angle <= REJOIN_CHECK_DEG; angle += TURN_STEP_DEG) {
       float turn = angle * RAD_PER_DEG;
       float side = path == RIGHT ? -1.0f : 1.0f;
       for (float radius = 0.5f * WHEEL_TRACK_MM; radius <= WHEEL_TRACK_MM; radius += 0.5f * WHEEL_TRACK_MM) {
-        IncludeFootprint(path, radius * sinf(turn), side * radius * (1.0f - cosf(turn)), side * turn);
+        float x = radius * sinf(turn), y = side * radius * (1.0f - cosf(turn));
+        if (angle <= TURN_CHECK_DEG) IncludeFootprint(limit[path], x, y, side * turn, turn_clearance);
+        IncludeFootprint(rejoin_limit[path - LEFT], x, y, side * turn, turn_clearance);
       }
     }
   }
@@ -153,7 +161,7 @@ static uint16_t ReadRay(PathRanges ranges, unsigned ray)
   return PlanningRange(ranges, (ray + RP_BINS - SCAN_CENTER) % RP_BINS);
 }
 
-static Clearance CheckPath(Path path, PathRanges ranges, uint16_t *space, float straight_preview)
+static Clearance CheckEnvelope(Path path, const uint16_t *envelope, PathRanges ranges, uint16_t *space)
 {
   *space = UINT16_MAX;
   bool missing = false;
@@ -162,12 +170,7 @@ static Clearance CheckPath(Path path, PathRanges ranges, uint16_t *space, float 
   unsigned first = path == STRAIGHT ? SCAN_CENTER - STRAIGHT_SCAN_HALF_DEG : 0U;
   unsigned end = path == STRAIGHT ? SCAN_CENTER + STRAIGHT_SCAN_HALF_DEG + 1U : RP_BINS;
   for (unsigned i = first; i < end; ++i) {
-    uint16_t reach = limit[path][i];
-    if (path == STRAIGHT && straight_preview < STRAIGHT_LOOKAHEAD_MM) {
-      float front = straight_preview + HALF_LENGTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM - LIDAR_FORWARD_MM;
-      float side = (HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM) / fmaxf(fabsf(ray_sin[i]), 0.00001f);
-      reach = (uint16_t)(fminf(front / ray_cos[i], side) + 1.0f);
-    }
+    uint16_t reach = envelope[i];
     bool rear = i < SCAN_CENTER - FRONT_HALF_DEG || i > SCAN_CENTER + FRONT_HALF_DEG;
     if (rear && reach <= start_limit[i]) continue;
     uint16_t measured = ReadRay(ranges, i);
@@ -193,15 +196,7 @@ static Clearance CheckPath(Path path, PathRanges ranges, uint16_t *space, float 
 
 static Clearance PathClear(Path path, PathRanges ranges, uint16_t *space)
 {
-  float preview = has_goal && !needs_alignment ? fmaxf(remaining * 1000.0f, MIN_STRAIGHT_PREVIEW_MM)
-                                               : STRAIGHT_LOOKAHEAD_MM;
-  return CheckPath(path, ranges, space, preview);
-}
-
-static Clearance ShortStraightClear(PathRanges ranges)
-{
-  uint16_t space;
-  return CheckPath(STRAIGHT, ranges, &space, SHORT_STRAIGHT_LOOKAHEAD_MM);
+  return CheckEnvelope(path, limit[path], ranges, space);
 }
 
 static float Wrap(float radians)
@@ -220,6 +215,16 @@ static Clearance ChoosePath(PathRanges ranges, Path *chosen)
   uint16_t straight_space;
   Clearance straight = PathClear(STRAIGHT, ranges, &straight_space);
   bool straight_clear = straight == CLEAR;
+  if (straight_clear && bypass_path != STRAIGHT) {
+    /* Keep rolling past the obstacle until the turn back also has room. */
+    Path rejoin = bypass_path == LEFT ? RIGHT : LEFT;
+    uint16_t space;
+    if (CheckEnvelope(rejoin, rejoin_limit[rejoin - LEFT], ranges, &space) != CLEAR) {
+      *chosen = STRAIGHT;
+      return CLEAR;
+    }
+    bypass_path = STRAIGHT;
+  }
   if (has_goal) {
     if (!straight_clear) {
       detour_grace = true;
@@ -233,14 +238,16 @@ static Clearance ChoosePath(PathRanges ranges, Path *chosen)
       return CLEAR;
     }
   }
-  if (!straight_clear && previous_path != STRAIGHT) {
+  Path preferred = bypass_path != STRAIGHT ? bypass_path : previous_path;
+  if (!straight_clear && preferred != STRAIGHT) {
     uint16_t space;
-    if (PathClear(previous_path, ranges, &space) == CLEAR) {
-      *chosen = previous_path;
+    if (PathClear(preferred, ranges, &space) == CLEAR) {
+      *chosen = preferred;
+      if (state == DRIVING && straight == OBSTACLE) bypass_path = preferred;
       return CLEAR;
     }
   }
-  bool uncertain = false;
+  bool uncertain = straight == UNKNOWN;
   for (Path path = STRAIGHT; path < PATH_COUNT; ++path) {
     uint16_t space;
     if (path == STRAIGHT) {
@@ -265,13 +272,11 @@ static Clearance ChoosePath(PathRanges ranges, Path *chosen)
       found = true;
     }
   }
-  if (found) return CLEAR;
-  Clearance short_straight = ShortStraightClear(ranges);
-  if (short_straight == CLEAR) {
-    *chosen = STRAIGHT;
+  if (found) {
+    if (state == DRIVING && straight == OBSTACLE) bypass_path = *chosen;
     return CLEAR;
   }
-  return uncertain || short_straight == UNKNOWN ? UNKNOWN : OBSTACLE;
+  return uncertain ? UNKNOWN : OBSTACLE;
 }
 
 static void Halt(State next)
@@ -296,7 +301,7 @@ static void Begin(uint32_t now)
   heading = distance = speed = x_m = y_m = 0.0f;
   previous_ax = previous_yaw_rate = 0.0f;
   has_sample = false;
-  previous_path = STRAIGHT;
+  previous_path = bypass_path = STRAIGHT;
   detour_grace = false;
   if (Lidar_FreshScan(now) == NULL) Lidar_Request(true);
 }
@@ -426,10 +431,7 @@ static bool AllowsRadarOnly(void)
 
 static void UseRadarOnly(void)
 {
-  if (state == ALIGNING) {
-    ImuPose_CancelCalibration();
-    MX1919_Stop();
-  }
+  if (state == ALIGNING) ImuPose_CancelCalibration();
   radar_only = true;
   heading = 0.0f;
   state = WAIT_RADAR;
@@ -451,7 +453,8 @@ static Clearance ChooseStartup(PathRanges ranges, Path *path, bool *align)
 {
   *align = false;
   if (needs_alignment && !radar_only) {
-    Clearance straight = ShortStraightClear(ranges);
+    uint16_t space;
+    Clearance straight = PathClear(STRAIGHT, ranges, &space);
     if (straight == CLEAR) {
       *path = STRAIGHT;
       *align = true;
@@ -588,12 +591,16 @@ void Avoid_Process(uint32_t now)
     return;
   }
   if (state == ALIGNING) {
-    Clearance straight = ShortStraightClear((PathRanges){scan->distance_mm, scan->sampled});
+    uint16_t space;
+    Clearance straight = PathClear(STRAIGHT, (PathRanges){scan->distance_mm, scan->sampled}, &space);
     if (straight != CLEAR) {
-      Halt(straight == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
-      return;
-    }
-    if (ImuPose_GetStatus(now).forward_known) {
+      if (straight == OBSTACLE && AllowsRadarOnly()) {
+        UseRadarOnly();
+      } else {
+        Halt(straight == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
+        return;
+      }
+    } else if (ImuPose_GetStatus(now).forward_known) {
       needs_alignment = false;
       SetBias();
       /* Reproject the startup samples now that the longitudinal axis is known. */
