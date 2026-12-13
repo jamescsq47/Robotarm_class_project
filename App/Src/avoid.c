@@ -32,7 +32,7 @@
 #define SPEED_AT_35_MPS 0.30f
 #define MAX_GAP_DEG 4U
 #define STRAIGHT_DUTY 35
-#define TURN_OUTER_DUTY 80
+#define TURN_OUTER_DUTY 100
 #define SHORT_ARC_DUTY 30
 #define SHORT_ARC_DEG 9U
 #define SHORT_ARC_MAX_MS 110U
@@ -640,7 +640,7 @@ static void ApplyPath(AvoidPath path, uint32_t now)
   if (path == AVOID_STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
   else {
     int16_t duty = decision.short_arc ? SHORT_ARC_DUTY : TURN_OUTER_DUTY;
-    /* The original ramp would spend 500 ms dropping from 80 to 30.
+    /* The original ramp would spend 700 ms dropping from 100 to 30.
      * Clear a higher output before starting a short arc in the same direction. */
     if (decision.short_arc && (MX1919_GetApplied(0U) > duty || MX1919_GetApplied(1U) > duty))
       MX1919_Stop();
