@@ -38,7 +38,22 @@ class Protocol(unittest.TestCase):
         self.assertEqual(encode(record, 100), b"V1 12 2 -250 -64 88 40 6A52\r\n")
         self.assertEqual(encode(record, 100, flip=True).split()[3], b"250")
         self.assertEqual(encode(record, 100, center=-.25).split()[3], b"0")
-        self.assertEqual(encode(record, 280).split()[2:6], [b"0"] * 4)
+
+    def test_lock_independent_of_latency(self):
+        # The same 220 ms packet is verified by the STM32 host tests.
+        demo = dict(sequence=13, state='locked', offset_x=0.25,
+                    corners_px=[[0, 0], [88, 0], [88, 110], [0, 110]], captured_monotonic_ms=1000)
+        self.assertEqual(encode(demo, 1220), b"V1 13 2 250 64 88 220 7BAE\r\n")
+        record = dict(sequence=13, state="locked", offset_x=-0.25,
+                      corners_px=[[0, 0], [0, 110], [88, 110], [88, 0]], captured_monotonic_ms=60)
+        for delay in (179, 180, 181, 220, 300, 500, 999, 2000, -1):
+            wire = encode(record, 60 + delay)
+            expected = delay if 0 <= delay < 999 else 999
+            self.assertEqual(wire.split()[2:7], [b"2", b"-250", b"-64", b"88", str(expected).encode()])
+        record.update(state="partial", captured_monotonic_ms=None)
+        self.assertEqual(encode(record, 500).split()[2:7], [b"1", b"-250", b"-64", b"88", b"999"])
+        record.update(state="missing")
+        self.assertEqual(encode(record, 500).split()[2:6], [b"0"] * 4)
 
     def test_two_recordings(self):
         logs = sorted((ROOT / "results").glob("*.jsonl"))
@@ -56,7 +71,7 @@ class Protocol(unittest.TestCase):
                 self.assertTrue(wire.endswith(b"\r\n") and len(wire) <= 64)
                 counts[int(fields[2])] += 1
             self.assertGreater(counts[2], 0)
-            print(log.name, "missing/stale, partial, locked:", counts)
+            print(log.name, "missing, partial, locked:", counts)
 
     def test_reference_frame(self):
         import cv2
