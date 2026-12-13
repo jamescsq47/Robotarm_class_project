@@ -32,7 +32,9 @@ typedef struct {
   AvoidPathReport paths[AVOID_PATH_COUNT], rejoin;
   AvoidPath rejoin_path;
   uint32_t frame_id, completed_ms;
-  bool has_frame, combined;
+  uint16_t span_deg;
+  int16_t center_deg;
+  bool has_frame, combined, in_path;
   const char *state, *action;
 } AvoidDecision;
 

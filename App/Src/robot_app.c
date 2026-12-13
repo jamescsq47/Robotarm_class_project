@@ -194,10 +194,11 @@ static void ProcessAvoidMonitor(uint32_t now)
     const char *rejoin_label = report.rejoin_path == AVOID_LEFT ? " rejoin_left=" : " rejoin_right=";
     bool checked_rejoin = report.rejoin_path != AVOID_PATH_COUNT;
     (void)snprintf(text, sizeof(text),
-                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s\r\n",
+                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s span_deg=%u center_deg=%d\r\n",
                    report.state, report.action, (unsigned long)report.frame_id,
                    (unsigned long)(now - report.completed_ms), report.combined ? "history" : "frame",
-                   straight, left, right, checked_rejoin ? rejoin_label : "", checked_rejoin ? rejoin : "");
+                   straight, left, right, checked_rejoin ? rejoin_label : "", checked_rejoin ? rejoin : "",
+                   (unsigned)report.span_deg, (int)report.center_deg);
   }
   if (Serial_Send(LINK_PC, text)) {
     avoid_report_ms = now;
