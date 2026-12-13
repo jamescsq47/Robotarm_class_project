@@ -18,7 +18,7 @@ typedef struct {
 typedef enum { AVOID_STRAIGHT, AVOID_LEFT, AVOID_RIGHT, AVOID_PATH_COUNT } AvoidPath;
 typedef enum { AVOID_CLEAR, AVOID_UNKNOWN, AVOID_OBSTACLE } AvoidClearance;
 typedef enum {
-  AVOID_NO_EVIDENCE, AVOID_ECHO, AVOID_NO_RETURN, AVOID_INTERPOLATED, AVOID_GAP, AVOID_HISTORY_RANGE
+  AVOID_NO_EVIDENCE, AVOID_ECHO, AVOID_NO_RETURN, AVOID_INTERPOLATED, AVOID_GAP, AVOID_HISTORY_RANGE, AVOID_OUT_OF_RANGE
 } AvoidEvidence;
 
 typedef struct {
@@ -35,7 +35,7 @@ typedef struct {
   uint16_t span_deg, left_deg, right_deg;
   int16_t center_deg;
   bool has_frame, combined, in_path, edge_near;
-  const char *state, *action;
+  const char *state, *action, *reason;
 } AvoidDecision;
 
 void Avoid_Init(void);

@@ -31,7 +31,7 @@
 #define ALIGN_DUTY 60
 #define ALIGN_BUFFER_SAMPLES 32U
 #define STRAIGHT_DUTY 35
-#define TURN_OUTER_DUTY 80
+#define TURN_OUTER_DUTY 70
 #define SCAN_CENTER 180U
 #define SECTOR_FIRST (SCAN_CENTER - 60U)
 #define SECTOR_LAST (SCAN_CENTER + 60U)
@@ -43,7 +43,7 @@
 #define YAW_COAST_S 0.20f
 #define STEER_SETTLE_MS 450U
 #define CLUSTER_STEP_MM 100U
-#define NO_RETURN_LOOKAHEAD_MM 1500U
+#define OBSTACLE_RANGE_MM 1000U
 #define ARRIVAL_RADIUS_M 0.12f
 #define PROGRESS_PERIOD_MS 5000U
 #define DETOUR_GRACE_MS 5000U
@@ -167,9 +167,10 @@ static uint16_t PlanningRange(PathRanges ranges, unsigned bin)
 {
   if (bin > SECTOR_LAST - SCAN_CENTER && bin < RP_BINS + SECTOR_FIRST - SCAN_CENTER) return 0U;
   uint16_t distance_mm = ranges.distance_mm[bin];
-  /* A reported zero supports only local lookahead. Keep the raw scan intact. */
+  /* Far returns confirm local clearance but must not bias path scores. */
+  if (distance_mm > OBSTACLE_RANGE_MM) return OBSTACLE_RANGE_MM;
   if (distance_mm == 0U && ranges.sampled != NULL && ranges.sampled[bin])
-    return NO_RETURN_LOOKAHEAD_MM;
+    return OBSTACLE_RANGE_MM;
   return distance_mm;
 }
 
@@ -191,9 +192,10 @@ static AvoidPathReport CheckEnvelope(const uint16_t *envelope, PathRanges ranges
       .clearance = AVOID_CLEAR, .bearing_deg = (int16_t)((int)i - (int)SCAN_CENTER), .limit_mm = reach,
       .range_mm = measured, .evidence = AVOID_ECHO
     };
-    if (measured == NO_RETURN_LOOKAHEAD_MM) {
+    if (measured == OBSTACLE_RANGE_MM) {
       if (ranges.sampled == NULL) ray.evidence = AVOID_HISTORY_RANGE;
       else if (ranges.distance_mm[bin] == 0U) ray.evidence = AVOID_NO_RETURN;
+      else if (ranges.distance_mm[bin] > OBSTACLE_RANGE_MM) ray.evidence = AVOID_OUT_OF_RANGE;
     }
     if (measured != 0U && measured <= reach) {
       ray.clearance = AVOID_OBSTACLE;
@@ -232,10 +234,13 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
   unsigned best = UINT16_MAX;
   for (unsigned i = SECTOR_FIRST; i <= SECTOR_LAST + 1U; ++i) {
     unsigned r = i <= SECTOR_LAST ? scan->distance_mm[(i + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
+    /* Clip before grouping, so a distant surface cannot trigger or widen
+     * a turn. Keep raw ranges intact for collision checks and diagnostics. */
+    if (r > OBSTACLE_RANGE_MM) r = 0U;
     if (!r && i <= SECTOR_LAST) continue;
     /* Count actual one-degree echoes, not the full span between separate
      * objects. The center ray is shared, so it cannot favor either side. */
-    if (r && r < NO_RETURN_LOOKAHEAD_MM) {
+    if (r) {
       if (i < SCAN_CENTER) ++report->left_deg;
       if (i > SCAN_CENTER) ++report->right_deg;
       /* During a right turn track the left edge (and vice versa). The
@@ -246,20 +251,17 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
         report->edge_near = true;
     }
     if (first && (!r || i - last > 2U || r > previous + CLUSTER_STEP_MM || previous > r + CLUSTER_STEP_MM)) {
-      /* A farther surface behind a closer edge is background. For an
-       * unbroken view without any edges, restrict planning to local space. */
+      /* A farther surface behind a closer edge is background. */
       unsigned before = first > SECTOR_FIRST
                         ? scan->distance_mm[(first - 1U + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
       unsigned after = last + 1U == i ? r : 0U;
       bool background = (before && before + CLUSTER_STEP_MM < nearest) ||
-                        (after && after + CLUSTER_STEP_MM < nearest) ||
-                        (nearest >= NO_RETURN_LOOKAHEAD_MM && !before && !after);
+                        (after && after + CLUSTER_STEP_MM < nearest);
       bool beyond = has_goal && nearest > remaining * 1000.0f + HALF_LENGTH_MM - LIDAR_FORWARD_MM + SAFETY_MM;
       float offset = first > SCAN_CENTER ? -ray_sin[first] : (last < SCAN_CENTER ? ray_sin[last] : 0.0f);
       bool in_path = offset * nearest < HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM;
-      bool alongside = nearest < NO_RETURN_LOOKAHEAD_MM &&
-                       ((bypass_path == AVOID_LEFT && last > SCAN_CENTER) ||
-                        (bypass_path == AVOID_RIGHT && first < SCAN_CENTER));
+      bool alongside = (bypass_path == AVOID_LEFT && last > SCAN_CENTER) ||
+                       (bypass_path == AVOID_RIGHT && first < SCAN_CENTER);
       /* A narrow pole must not hide a wider obstacle in a different cluster. */
       bool wide = last - first >= TURN_SPAN_DEG;
       bool best_wide = report->span_deg >= TURN_SPAN_DEG;
@@ -811,6 +813,15 @@ AvoidDecision Avoid_GetDecision(void)
   AvoidDecision report = decision;
   report.state = state_names[state];
   report.action = state == DRIVING ? actions[previous_path] : (state == ALIGNING ? "align" : "stop");
+  report.reason = report.state;
+  if (state == DRIVING) {
+    if (previous_path == AVOID_STRAIGHT) report.reason = "straight";
+    else if (report.paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE) report.reason = "blocked";
+    else if (report.in_path && report.span_deg >= TURN_SPAN_DEG) report.reason = "span";
+    else if (report.edge_near) report.reason = "edge";
+    else if (report.paths[AVOID_STRAIGHT].clearance == AVOID_UNKNOWN) report.reason = "gap";
+    else report.reason = has_goal ? "goal" : "heading";
+  }
   return report;
 }
 
