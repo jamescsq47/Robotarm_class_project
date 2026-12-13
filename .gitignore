@@ -14,3 +14,5 @@ compile_commands.json
 *.exe
 *.log
 .DS_Store
+__pycache__/
+.venv/

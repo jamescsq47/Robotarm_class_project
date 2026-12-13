@@ -118,9 +118,10 @@ class BoxTracker:
         if visible.mean() < 0.55:
             return None
         patch = cv2.warpPerspective(gray, projection, (CHECK_WIDTH, CHECK_HEIGHT))
-        observed = self.detail(patch)[4:-4, 4:-4][visible]
+        # Keep masked pixels as explicit 2-D columns for OpenCV 5.
+        observed = self.detail(patch)[4:-4, 4:-4][visible].reshape(-1, 1)
         if not any(
-            cv2.matchTemplate(observed, expected[visible], cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.32
+            cv2.matchTemplate(observed, expected[visible].reshape(-1, 1), cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.32
             for _, _, expected in self.references
         ):
             return None
@@ -207,7 +208,13 @@ def main():
     parser.add_argument("--fps", type=int, choices=(30, 60), default=30)
     parser.add_argument("--frames", type=int, default=0, help="Stop after this many processed frames")
     parser.add_argument("--jpeg", type=Path, help="Save the final processed frame with its own result")
+    parser.add_argument("--uart", help="Send observations to STM32, e.g. /dev/serial0")
+    parser.add_argument("--center", type=float, default=0.0, help="Calibrated offset_x at the gripper center")
+    parser.add_argument("--hfov", type=float, default=48.0, help="Horizontal FOV after rotation, degrees")
+    parser.add_argument("--flip", action="store_true", help="Invert left/right for a mirrored installation")
     args = parser.parse_args()
+    if not -0.5 <= args.center <= 0.5 or not 10 <= args.hfov <= 110:
+        parser.error("Expected --center in [-0.5,0.5] and --hfov in [10,110]")
     if args.frames < 0 or (args.jpeg and not args.frames):
         parser.error("--frames must be positive when saving a JPEG")
 
@@ -231,7 +238,11 @@ def main():
 
     sequence = 0
     processed = 0
+    link = None
     try:
+        if args.uart:
+            from vision_uart import VisionUART
+            link = VisionUART(args.uart, center=args.center, hfov=args.hfov, flip=args.flip)
         while not args.frames or processed < args.frames:
             sequence, captured_at, frame = stream.next(sequence)
             if sequence <= max(6, args.fps // 3):
@@ -267,6 +278,8 @@ def main():
                 if overlay is not None:
                     color = (0, 160, 255) if clipped else (30, 245, 55)
                     cv2.polylines(overlay, [points], True, color, 4, cv2.LINE_AA)
+            if link is not None:
+                link.publish(record)
             print(json.dumps(record), flush=True)
             if overlay is not None:
                 cv2.line(overlay, (HEIGHT // 2, 0), (HEIGHT // 2, WIDTH - 1), (240, 240, 240), 2)
@@ -282,6 +295,8 @@ def main():
     finally:
         stream.stopped = True
         stream.thread.join(timeout=1)
+        if link is not None:
+            link.close()
 
 
 if __name__ == "__main__":
