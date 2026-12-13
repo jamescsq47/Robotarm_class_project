@@ -25,7 +25,6 @@ const RpScan *Lidar_FreshScan(uint32_t time)
 
 void Lidar_Request(bool start) { lidar_requested = start; }
 void MX1919_SetDuty(int16_t l, int16_t r) { left = l; right = r; }
-void MX1919_SetTurnDuty(int16_t l, int16_t r) { MX1919_SetDuty(l, r); }
 void MX1919_Stop(void) { left = right = applied[0] = applied[1] = 0; }
 
 bool MPU6050_GetSample(uint32_t time, MPU6050_RawData *data, uint32_t *age)
@@ -382,11 +381,13 @@ static void CheckHeldDirection(void)
   SetPanel(-16, 14, 403);
   StepWithScan();
   assert(left == 80 && !right);
+  applied[0] = 80;
   SetPanel(-35, 14, 260);
   scan.distance_mm[330] = 241;
   StepWithScan();
   assert(Avoid_GetDecision().paths[AVOID_RIGHT].clearance == AVOID_OBSTACLE);
   assert(Avoid_GetDecision().short_arc && left == 30 && !right);
+  assert(applied[0] == 0); /* previous high PWM no longer active */
   for (unsigned i = 2; i <= 4; ++i) {
     StepWithScan();
     assert(Avoid_GetDecision().switch_votes == i);
@@ -632,22 +633,15 @@ static void CheckBoxBypass(bool fixed_goal)
   bool turned = false, resumed = false;
   unsigned first_straight = 0, first_return = 0;
   int initial_turn = 0;
-  /* Model the normal and turning ramps with a 20 cm wheel track. */
-  bool turning = false;
-  int actual_left = 0, actual_right = 0;
+  /* Model the original 1% per 10 ms ramp with a 20 cm wheel track. */
   float prev_speed = 0.0f, v = 0.0f;
   for (unsigned i = 0; i < 520U && Avoid_IsActive() && (fixed_goal || x < 3.0f); ++i) {
     for (unsigned j = 0; j < 5U; ++j) {
-      if (!left || !right) {
-        turning = true;
-        actual_left = actual_left + 2 < left ? actual_left + 2 : left;
-        actual_right = actual_right + 2 < right ? actual_right + 2 : right;
-      } else {
-        int step = turning ? 2 : 1;
-        actual_left += (int)fminf(step, fmaxf(-step, left - actual_left));
-        actual_right += (int)fminf(step, fmaxf(-step, right - actual_right));
-        if (actual_left == left && actual_right == right) turning = false;
-      }
+      int actual_left = applied[0], actual_right = applied[1];
+      if (left == 0) actual_left = 0;
+      else if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
+      if (right == 0) actual_right = 0;
+      else if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
       applied[0] = actual_left;
       applied[1] = actual_right;
       v = (.30f / 35) * (actual_left + actual_right) * .5f;

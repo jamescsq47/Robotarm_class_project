@@ -637,14 +637,14 @@ static void ApplyPath(AvoidPath path, uint32_t now)
     progress_ms = now;
     progress_remaining = remaining;
   }
-  if (path == AVOID_STRAIGHT) {
-    if (previous_path != AVOID_STRAIGHT || settling)
-      MX1919_SetTurnDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
-    else MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
-  }
+  if (path == AVOID_STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
   else {
     int16_t duty = decision.short_arc ? SHORT_ARC_DUTY : TURN_OUTER_DUTY;
-    MX1919_SetTurnDuty(path == AVOID_LEFT ? 0 : duty, path == AVOID_RIGHT ? 0 : duty);
+    /* The original ramp would spend 500 ms dropping from 80 to 30.
+     * Clear a higher output before starting a short arc in the same direction. */
+    if (decision.short_arc && (MX1919_GetApplied(0U) > duty || MX1919_GetApplied(1U) > duty))
+      MX1919_Stop();
+    MX1919_SetDuty(path == AVOID_LEFT ? 0 : duty, path == AVOID_RIGHT ? 0 : duty);
   }
   if (path != AVOID_STRAIGHT) settling = false;
   else if (previous_path != AVOID_STRAIGHT) {

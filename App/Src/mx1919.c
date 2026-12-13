@@ -21,7 +21,7 @@ static SideState sides[2] = {
   {&htim3, TIM_CHANNEL_3, TIM_CHANNEL_4, 0, 0, 0, 0},
   {&htim2, TIM_CHANNEL_1, TIM_CHANNEL_2, 0, 0, 0, 0}
 };
-static uint8_t initialized, turn_ramp;
+static uint8_t initialized;
 static uint32_t last_service;
 
 static int16_t ClampDuty(int16_t duty)
@@ -64,20 +64,12 @@ uint8_t MX1919_Init(void)
 
 void MX1919_SetDuty(int16_t left, int16_t right)
 {
-  turn_ramp = 0U;
   sides[0].target = ClampDuty(left);
   sides[1].target = ClampDuty(right);
 }
 
-void MX1919_SetTurnDuty(int16_t left, int16_t right)
-{
-  MX1919_SetDuty(left, right);
-  turn_ramp = 1U;
-}
-
 void MX1919_Stop(void)
 {
-  turn_ramp = 0U;
   if (!initialized) return;
   uint32_t now = HAL_GetTick();
   for (uint8_t i = 0U; i < 2U; ++i)
@@ -111,14 +103,8 @@ void MX1919_Process(uint32_t now)
         (uint32_t)(now - side->off_since) < MX1919_REVERSAL_DELAY_MS)
       continue;
 
-    /* A reduced-speed arc must take effect on the next service tick. */
-    if (turn_ramp && side->target > 0) {
-      int16_t delta = side->target - side->applied;
-      if (delta > 2) delta = 2;
-      if (delta < -2 && sides[1U - i].target != 0) delta = -2;
-      side->applied += delta;
-    }
-    else if (side->applied < side->target) ++side->applied;
+    /* Soft start, at most one percentage point per service interval. */
+    if (side->applied < side->target) ++side->applied;
     else if (side->applied > side->target) --side->applied;
     side->last_direction = direction;
     uint32_t magnitude = (uint32_t)(side->applied < 0 ?
