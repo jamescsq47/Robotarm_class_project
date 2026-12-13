@@ -134,7 +134,7 @@ static void CheckAutoAlignment(void)
   scan.distance_mm[0] = 300U;
   StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && strcmp(Avoid_GetStatus().mode, "radar") == 0);
-  assert((left == 0 && right == 60) || (left == 60 && right == 0));
+  assert((left == 0 && right == 80) || (left == 80 && right == 0));
 }
 
 static void CheckForwardSector(void)
@@ -173,12 +173,12 @@ static void CheckAngularBypass(void)
     AvoidDecision d = Avoid_GetDecision();
     assert(d.span_deg == 30U && d.center_deg == sign * 5);
     assert(d.paths[AVOID_STRAIGHT].clearance == AVOID_CLEAR);
-    assert(left == (sign > 0 ? 0 : 60) && right == (sign > 0 ? 60 : 0));
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
     /* A clipped contour can shrink below 30 while still in the corridor. */
     scan.distance_mm[(360 + sign * 20) % 360] = 2500U;
     StepWithScan();
     assert(Avoid_GetDecision().span_deg == 29U);
-    assert(left == (sign > 0 ? 0 : 60) && right == (sign > 0 ? 60 : 0));
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
     for (int a = -10; a <= 20; ++a) scan.distance_mm[(360 + sign * a) % 360] = 2500U;
     StepWithScan();
     d = Avoid_GetDecision();
@@ -251,6 +251,87 @@ static void CheckBlockedRecovery(void)
   assert(left == 0 && right == 0);
 }
 
+static void CheckBlockedDetour(void)
+{
+  for (int sign = -1; sign <= 1; sign += 2) {
+    Start(0, 3000);
+    scan.distance_mm[0] = 145U;
+    StepWithScan();
+    assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);
+
+    /* At +/-60 degrees a 240 mm echo excludes only the turn toward it. */
+    scan.distance_mm[0] = 300U;
+    unsigned side = sign > 0 ? 60 : 300, other = 360 - side;
+    scan.distance_mm[side] = scan.distance_mm[other] = 240U;
+    for (int n = 0; n < 4; ++n) StepWithScan();
+    assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);
+    scan.distance_mm[side] = 2500U;
+    StepWithScan();
+    scan.distance_mm[side] = 240U;
+    scan.distance_mm[other] = 2500U;
+    StepWithScan(); /* switching sides restarts confirmation */
+    Avoid_Process(now);
+    assert(!left && !right && !strcmp(Avoid_GetStatus().state, "blocked"));
+    StepWithScan();
+    AvoidDecision d = Avoid_GetDecision();
+    assert(!strcmp(d.state, "driving") && Avoid_GetStatus().goal_x_mm == 3000);
+    assert(d.paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE);
+    assert(d.paths[sign > 0 ? AVOID_RIGHT : AVOID_LEFT].clearance == AVOID_OBSTACLE);
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
+
+    /* Both arcs open, but the obstacle still exceeds the angular threshold. */
+    Start(0, 0);
+    scan.distance_mm[0] = 145U;
+    StepWithScan();
+    for (int a = -10; a <= 22; ++a) scan.distance_mm[(360 + sign * a) % 360] = 300U;
+    StepWithScan();
+    assert(!left && !right);
+    StepWithScan();
+    d = Avoid_GetDecision();
+    assert(d.span_deg >= 30U && d.paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE);
+    assert(d.paths[AVOID_LEFT].clearance == AVOID_CLEAR && d.paths[AVOID_RIGHT].clearance == AVOID_CLEAR);
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
+  }
+}
+
+static void CheckTurnEdges(void)
+{
+  for (int sign = -1; sign <= 1; sign += 2) {
+    Start(0, 3000);
+    /* The main cluster favors turning toward sign, but that side contains
+     * a second, larger obstacle. Count both before committing to the turn. */
+    for (int a = -20; a <= 10; ++a) scan.distance_mm[(360 + sign * a) % 360] = 750U;
+    for (int a = 32; a <= 55; ++a) scan.distance_mm[(360 + sign * a) % 360] = 900U;
+    StepWithScan();
+    AvoidDecision d = Avoid_GetDecision();
+    assert(d.left_deg == (sign > 0 ? 20 : 34) && d.right_deg == (sign > 0 ? 34 : 20));
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
+
+    for (unsigned a = 0; a < RP_BINS; ++a) scan.distance_mm[a] = 2500U;
+    /* Only a narrow fragment is left on the outside of the turn. */
+    for (int a = 30; a <= 34; ++a) scan.distance_mm[(360 + sign * a) % 360] = 450U;
+    StepWithScan();
+    d = Avoid_GetDecision();
+    assert(d.paths[AVOID_STRAIGHT].clearance == AVOID_CLEAR && d.edge_near);
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
+    for (int a = 30; a <= 34; ++a) scan.distance_mm[(360 + sign * a) % 360] = 700U;
+    StepWithScan();
+    assert(!Avoid_GetDecision().edge_near && left == 35 && right == 35);
+
+    Start(0, 0);
+    scan.distance_mm[(360 + sign * 8) % 360] = 300U;
+    StepWithScan();
+    assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
+    scan.distance_mm[(360 + sign * 8) % 360] = 2500U;
+    scan.distance_mm[(360 + sign * 30) % 360] = 450U;
+    StepWithScan();
+    assert(Avoid_GetDecision().edge_near && left != right);
+    scan.distance_mm[0] = 140U;
+    StepWithScan();
+    assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);
+  }
+}
+
 static void CheckNearObstacleTurns(void)
 {
   Start(0, 0);
@@ -261,7 +342,7 @@ static void CheckNearObstacleTurns(void)
   scan.distance_mm[8] = 300U;
   StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "driving") == 0);
-  assert((left == 0 && right == 60) || (left == 60 && right == 0));
+  assert((left == 0 && right == 80) || (left == 80 && right == 0));
   AvoidDecision report = Avoid_GetDecision();
   assert(report.has_frame && !report.combined && report.frame_id == scan.frame_id);
   assert(strcmp(report.action, left == 0 ? "left" : "right") == 0);
@@ -270,7 +351,10 @@ static void CheckNearObstacleTurns(void)
   assert(straight.bearing_deg == 8 && straight.range_mm == 300U && straight.limit_mm >= 300U);
   assert(report.paths[left == 0 ? AVOID_LEFT : AVOID_RIGHT].clearance == AVOID_CLEAR);
 
-  scan.distance_mm[8] = 1000U;
+  scan.distance_mm[8] = 2500U;
+  StepWithScan();
+  assert(left != right); /* central return at 320 mm still in the path */
+  scan.distance_mm[0] = 2500U;
   StepWithScan();
   assert(left == 35 && right == 35);
 }
@@ -412,7 +496,7 @@ static void CheckBoxBypass(bool fixed_goal)
       PublishScan();
     }
     Avoid_Process(now);
-    if (Avoid_IsActive()) assert((left == 35 && right == 35) || (left == 0 && right == 60) || (left == 60 && right == 0));
+    if (Avoid_IsActive()) assert((left == 35 && right == 35) || (left == 0 && right == 80) || (left == 80 && right == 0));
     if (left != right && !turned) initial_turn = left - right;
     if (left != right) turned = true;
     if (turned && !first_straight && left == 35 && right == 35) first_straight = i;
@@ -529,13 +613,13 @@ int main(void)
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0);
 
   Start(-25, 0);
-  assert(left == 60 && right == 0);
+  assert(left == 80 && right == 0);
   imu_online = false;
   Avoid_Process(now);
   assert(!Avoid_IsActive() && left == 0 && right == 0);
 
   Start(25, 0);
-  assert(left == 0 && right == 60);
+  assert(left == 0 && right == 80);
 
   Start(0, 0);
   scan.distance_mm[0] = 145U; /* 95 mm in front of the bumper */
@@ -566,7 +650,9 @@ int main(void)
   CheckAutoAlignment();
   CheckForwardSector();
   CheckBlockedRecovery();
+  CheckBlockedDetour();
   CheckAngularBypass();
+  CheckTurnEdges();
   CheckNearObstacleTurns();
   CheckMissingStart();
   CheckScannedWithoutReturns();
