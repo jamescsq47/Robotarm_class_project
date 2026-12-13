@@ -333,6 +333,16 @@ static void TestSensors(void)
   for (unsigned i = 0U; i < 14U; ++i) Step(1U);
   assert(strstr(pi, "FRAME_BEGIN 1 360 ") && strstr(pi, "FRAME_DATA 1 0 1000 ") &&
          strstr(pi, "FRAME_DATA 1 330 ") && strstr(pi, "FRAME_END 1"));
+  /* Keep scans flowing until the IMU-free start enters radar mode. */
+  Send(&huart3, "avoid start\n");
+  for (unsigned n = 0; n < 80U; ++n) {
+    pc[0] = 0;
+    DmaFeed(scan + 12U, 10U);
+    Step(100U);
+  }
+  assert(strstr(pc, "DATA AVOID_DECISION") && strstr(pc, " pwm=0,0 yaw_cdeg="));
+  assert(strstr(pc, " yaw_valid=0 votes=0\r\n"));
+  Send(&huart3, "avoid stop\n");
   Step(1001U);
   Send(&huart2, "lidar frame\n");
   assert(strstr(pi, "ERR FRAME_UNAVAILABLE"));
@@ -340,6 +350,23 @@ static void TestSensors(void)
   assert(last_lidar_command == 0x25U);
   Send(&huart3, "lidar status\n");
   assert(strstr(pc, "state=stopped"));
+}
+
+static void TestTurnRamp(void)
+{
+  MX1919_Stop();
+  MX1919_SetDuty(35, 35);
+  for (unsigned n = 0; n < 35; ++n) Step(10U);
+  assert(MX1919_GetApplied(0) == 35 && MX1919_GetApplied(1) == 35);
+  MX1919_SetTurnDuty(80, 0);
+  for (unsigned n = 0; n < 22; ++n) Step(10U);
+  assert(MX1919_GetApplied(0) == 79 && MX1919_GetApplied(1) == 0);
+  Step(10U);
+  assert(MX1919_GetApplied(0) == 80);
+  MX1919_SetTurnDuty(30, 0);
+  Step(10U);
+  assert(MX1919_GetApplied(0) == 30);
+  MX1919_Stop();
 }
 
 static void TestFullDuty(void)
@@ -532,6 +559,7 @@ int main(void)
   TestPickAndDriveReversal();
   TestSensors();
   TestFullDuty();
+  TestTurnRamp();
   TestMagnetometer();
   TestPiMonitor();
   TestAvoidCommands();

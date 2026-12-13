@@ -7,7 +7,7 @@ typedef enum { LINK_PC, LINK_PI, LINK_ZIGBEE, LINK_COUNT } SerialLink;
 typedef enum { LINE_NONE, LINE_READY, LINE_INVALID } LineResult;
 
 #define SERIAL_LINE_SIZE 192U
-#define SERIAL_TX_SIZE 384U
+#define SERIAL_TX_SIZE 512U
 
 void Serial_Init(void);
 void Serial_Service(void);

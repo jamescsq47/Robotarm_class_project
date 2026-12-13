@@ -37,6 +37,8 @@ static uint32_t pi_monitor_dropped;
 static bool pi_monitor_enabled;
 static bool avoid_monitor_enabled;
 static uint32_t avoid_report_ms;
+static unsigned avoid_report_votes;
+static bool avoid_report_short;
 static const char *avoid_report_state, *avoid_report_action;
 
 static void RecordPiLine(const char *line)
@@ -178,7 +180,8 @@ static void ProcessAvoidMonitor(uint32_t now)
   if (!avoid_monitor_enabled || exports[LINK_PC].active || !Serial_CanWrite(LINK_PC)) return;
   AvoidDecision report = Avoid_GetDecision();
   bool active = Avoid_IsActive();
-  if (active && report.state == avoid_report_state &&
+  if (active && report.state == avoid_report_state && report.switch_votes == avoid_report_votes &&
+      report.short_arc == avoid_report_short &&
       strcmp(report.action, avoid_report_action) == 0 && now - avoid_report_ms < AVOID_MONITOR_INTERVAL_MS) return;
 
   char text[SERIAL_TX_SIZE];
@@ -186,6 +189,7 @@ static void ProcessAvoidMonitor(uint32_t now)
     (void)snprintf(text, sizeof(text), "DATA AVOID_DECISION state=%s action=%s frame=none\r\n",
                    report.state, report.action);
   } else {
+    ImuPoseStatus pose = ImuPose_GetStatus(now);
     char straight[48], left[48], right[48], rejoin[48];
     FormatPathReport(straight, report.paths[AVOID_STRAIGHT]);
     FormatPathReport(left, report.paths[AVOID_LEFT]);
@@ -194,15 +198,19 @@ static void ProcessAvoidMonitor(uint32_t now)
     const char *rejoin_label = report.rejoin_path == AVOID_LEFT ? " rejoin_left=" : " rejoin_right=";
     bool checked_rejoin = report.rejoin_path != AVOID_PATH_COUNT;
     (void)snprintf(text, sizeof(text),
-                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s span_deg=%u center_deg=%d occ_lr=%u,%u edge_near=%u reason=%s\r\n",
+                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s span_deg=%u center_deg=%d occ_lr=%u,%u edge_near=%u reason=%s pwm=%d,%d yaw_cdeg=%ld yaw_valid=%u votes=%u\r\n",
                    report.state, report.action, (unsigned long)report.frame_id,
                    (unsigned long)(now - report.completed_ms), report.combined ? "history" : "frame",
                    straight, left, right, checked_rejoin ? rejoin_label : "", checked_rejoin ? rejoin : "",
                    (unsigned)report.span_deg, (int)report.center_deg,
-                   (unsigned)report.left_deg, (unsigned)report.right_deg, (unsigned)report.edge_near, report.reason);
+                   (unsigned)report.left_deg, (unsigned)report.right_deg, (unsigned)report.edge_near, report.reason,
+                   (int)MX1919_GetApplied(0U), (int)MX1919_GetApplied(1U), (long)pose.yaw_cdeg,
+                   (unsigned)(pose.fresh && pose.yaw_valid), report.switch_votes);
   }
   if (Serial_Send(LINK_PC, text)) {
     avoid_report_ms = now;
+    avoid_report_votes = report.switch_votes;
+    avoid_report_short = report.short_arc;
     avoid_report_state = report.state;
     avoid_report_action = report.action;
     avoid_monitor_enabled = active;
