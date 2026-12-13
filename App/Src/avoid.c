@@ -33,9 +33,6 @@
 #define MAX_GAP_DEG 4U
 #define STRAIGHT_DUTY 35
 #define TURN_OUTER_DUTY 100
-#define SHORT_ARC_DUTY 30
-#define SHORT_ARC_DEG 9U
-#define SHORT_ARC_MAX_MS 110U
 #define SWITCH_FRAMES 4U
 #define SWITCH_MARGIN_DEG 5U
 #define SCAN_CENTER 180U
@@ -75,7 +72,6 @@ typedef struct {
  * swept space, where the scan must provide evidence of clearance. */
 static uint16_t start_limit[RP_BINS], limit[AVOID_PATH_COUNT][RP_BINS];
 static unsigned switch_votes;
-static uint16_t short_limit[2][RP_BINS];
 static uint16_t rejoin_limit[2][RP_BINS];
 static float ray_cos[RP_BINS], ray_sin[RP_BINS];
 static State state;
@@ -151,7 +147,7 @@ void Avoid_Init(void)
     start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, ray_cos[i], ray_sin[i], turn_clearance);
     for (unsigned path = 0; path < AVOID_PATH_COUNT; ++path) limit[path][i] = start_limit[i];
     for (AvoidPath path = AVOID_LEFT; path <= AVOID_RIGHT; ++path)
-      short_limit[path - AVOID_LEFT][i] = rejoin_limit[path - AVOID_LEFT][i] = start_limit[i];
+      rejoin_limit[path - AVOID_LEFT][i] = start_limit[i];
   }
   for (unsigned travel = PATH_STEP_MM; travel <= STRAIGHT_LOOKAHEAD_MM; travel += PATH_STEP_MM) {
     IncludeFootprint(limit[AVOID_STRAIGHT], (float)travel, 0.0f, 0.0f, straight_clearance);
@@ -163,7 +159,6 @@ void Avoid_Init(void)
       float side = path == AVOID_RIGHT ? -1.0f : 1.0f;
       for (float radius = 0.5f * WHEEL_TRACK_MM; radius <= WHEEL_TRACK_MM; radius += 0.5f * WHEEL_TRACK_MM) {
         float x = radius * sinf(turn), y = side * radius * (1.0f - cosf(turn));
-        if (angle <= SHORT_ARC_DEG) IncludeFootprint(short_limit[path - AVOID_LEFT], x, y, side * turn, turn_clearance);
         if (angle <= TURN_CHECK_DEG) IncludeFootprint(limit[path], x, y, side * turn, turn_clearance);
         IncludeFootprint(rejoin_limit[path - AVOID_LEFT], x, y, side * turn, turn_clearance);
       }
@@ -313,7 +308,7 @@ static float Wrap(float radians)
 }
 
 /* Called once per fresh driving frame, never by the stationary history check. */
-static AvoidClearance HoldBypass(PathRanges ranges, AvoidDecision *report, AvoidPath *chosen)
+static AvoidClearance HoldBypass(AvoidDecision *report, AvoidPath *chosen)
 {
   AvoidPath current = bypass_path;
   AvoidPath other = current == AVOID_LEFT ? AVOID_RIGHT : AVOID_LEFT;
@@ -332,13 +327,6 @@ static AvoidClearance HoldBypass(PathRanges ranges, AvoidDecision *report, Avoid
   }
   *chosen = current;
   if (here == AVOID_CLEAR) return AVOID_CLEAR;
-  /* If only the end of the normal arc is obstructed, take a slower,
-   * shorter step in the same direction and check it again next scan. */
-  if (here == AVOID_OBSTACLE && there == AVOID_CLEAR && scan_period_ms <= SHORT_ARC_MAX_MS &&
-      CheckEnvelope(short_limit[current - AVOID_LEFT], ranges).clearance == AVOID_CLEAR) {
-    report->short_arc = true;
-    return AVOID_CLEAR;
-  }
   if (report->paths[AVOID_STRAIGHT].clearance == AVOID_CLEAR) {
     *chosen = AVOID_STRAIGHT;
     return AVOID_CLEAR;
@@ -363,7 +351,7 @@ static AvoidClearance ChoosePath(PathRanges ranges, AvoidDecision *report, Avoid
     if (!straight_clear) {
       passing = false;
       if (has_goal) detour_grace = true;
-      return HoldBypass(ranges, report, chosen);
+      return HoldBypass(report, chosen);
     }
     switch_votes = 0U;
   }
@@ -638,14 +626,7 @@ static void ApplyPath(AvoidPath path, uint32_t now)
     progress_remaining = remaining;
   }
   if (path == AVOID_STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
-  else {
-    int16_t duty = decision.short_arc ? SHORT_ARC_DUTY : TURN_OUTER_DUTY;
-    /* The original ramp would spend 700 ms dropping from 100 to 30.
-     * Clear a higher output before starting a short arc in the same direction. */
-    if (decision.short_arc && (MX1919_GetApplied(0U) > duty || MX1919_GetApplied(1U) > duty))
-      MX1919_Stop();
-    MX1919_SetDuty(path == AVOID_LEFT ? 0 : duty, path == AVOID_RIGHT ? 0 : duty);
-  }
+  else MX1919_SetDuty(path == AVOID_LEFT ? 0 : TURN_OUTER_DUTY, path == AVOID_RIGHT ? 0 : TURN_OUTER_DUTY);
   if (path != AVOID_STRAIGHT) settling = false;
   else if (previous_path != AVOID_STRAIGHT) {
     settling = true;
@@ -760,12 +741,6 @@ void Avoid_Process(uint32_t now)
   const RpScan *scan = Lidar_FreshScan(now);
   bool radar_ready = scan != NULL && now - scan->completed_ms <= SCAN_MAX_AGE_MS &&
                      scan->period_ms <= SCAN_MAX_AGE_MS;
-  /* Never extend the short step through a delayed or missing scan. */
-  if (state == DRIVING && decision.short_arc && radar_ready && scan->frame_id == frame_id &&
-      now - scan->completed_ms > SHORT_ARC_MAX_MS) {
-    Halt(BLOCKED);
-    return;
-  }
   if (!radar_ready && (state == WAIT_CLEAR || state == ALIGNING || state == DRIVING || state == BLOCKED)) {
     Halt(RADAR_LOST);
     return;
@@ -864,8 +839,7 @@ AvoidDecision Avoid_GetDecision(void)
   report.action = state == DRIVING ? actions[previous_path] : (state == ALIGNING ? "align" : "stop");
   report.reason = report.state;
   if (state == DRIVING) {
-    if (report.short_arc) report.reason = "short_arc";
-    else if (report.switch_votes >= SWITCH_FRAMES) report.reason = "switch";
+    if (report.switch_votes >= SWITCH_FRAMES) report.reason = "switch";
     else if (previous_path == AVOID_STRAIGHT) report.reason = "straight";
     else if (report.paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE) report.reason = "blocked";
     else if (report.in_path && report.span_deg >= TURN_SPAN_DEG) report.reason = "span";

@@ -35,7 +35,6 @@ typedef struct {
   uint16_t span_deg, left_deg, right_deg;
   int16_t center_deg;
   unsigned switch_votes;
-  bool short_arc;
   bool has_frame, combined, in_path, edge_near;
   const char *state, *action, *reason;
 } AvoidDecision;

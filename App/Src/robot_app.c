@@ -38,7 +38,6 @@ static bool pi_monitor_enabled;
 static bool avoid_monitor_enabled;
 static uint32_t avoid_report_ms;
 static unsigned avoid_report_votes;
-static bool avoid_report_short;
 static const char *avoid_report_state, *avoid_report_action;
 
 static void RecordPiLine(const char *line)
@@ -181,7 +180,6 @@ static void ProcessAvoidMonitor(uint32_t now)
   AvoidDecision report = Avoid_GetDecision();
   bool active = Avoid_IsActive();
   if (active && report.state == avoid_report_state && report.switch_votes == avoid_report_votes &&
-      report.short_arc == avoid_report_short &&
       strcmp(report.action, avoid_report_action) == 0 && now - avoid_report_ms < AVOID_MONITOR_INTERVAL_MS) return;
 
   char text[SERIAL_TX_SIZE];
@@ -210,7 +208,6 @@ static void ProcessAvoidMonitor(uint32_t now)
   if (Serial_Send(LINK_PC, text)) {
     avoid_report_ms = now;
     avoid_report_votes = report.switch_votes;
-    avoid_report_short = report.short_arc;
     avoid_report_state = report.state;
     avoid_report_action = report.action;
     avoid_monitor_enabled = active;

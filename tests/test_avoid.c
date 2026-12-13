@@ -386,36 +386,29 @@ static void CheckHeldDirection(void)
   scan.distance_mm[330] = 241;
   StepWithScan();
   assert(Avoid_GetDecision().paths[AVOID_RIGHT].clearance == AVOID_OBSTACLE);
-  assert(Avoid_GetDecision().short_arc && left == 30 && !right);
-  assert(applied[0] == 0); /* previous high PWM no longer active */
-  for (unsigned i = 2; i <= 4; ++i) {
-    StepWithScan();
-    assert(Avoid_GetDecision().switch_votes == i);
-    if (i < 4) assert(left == 30 && !right);
-    else assert(!left && right == 100);
+  assert(!left && !right && !applied[0] && !strcmp(Avoid_GetStatus().state, "blocked"));
+}
+
+static void CheckStartupDirection(void)
+{
+  for (int sign = -1; sign <= 1; sign += 2) {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+      Start(0, 2000);
+      assert(left == 35 && right == 35);
+      Avoid_Stop();
+      Avoid_Goto(2000, 0, now);
+      if (scenario == 1) scan.distance_mm[(360 + sign * 47) % 360] = 300;
+      if (scenario == 2) {
+        for (int a = 13; a <= 31; ++a) scan.distance_mm[(360 + sign * a) % 360] = 950;
+      }
+      for (unsigned i = 0; i < 21; ++i) StepWithScan();
+      if (scenario == 0) assert(left == 35 && right == 35);
+      else {
+        assert(left == (sign < 0 ? 100 : 0) && right == (sign < 0 ? 0 : 100));
+        assert(!strcmp(Avoid_GetDecision().reason, scenario == 1 ? "blocked" : "span"));
+      }
+    }
   }
-  Start(0, 0);
-  SetPanel(-16, 14, 403);
-  StepWithScan();
-  SetPanel(-35, 14, 260);
-  scan.distance_mm[330] = 241;
-  StepWithScan();
-  assert(left == 30 && !right);
-  now += 111U;
-  imu_time = now;
-  Avoid_Process(now);
-  assert(!left && !right && !strcmp(Avoid_GetStatus().state, "blocked"));
-  Start(0, 0);
-  SetPanel(-16, 14, 403);
-  StepWithScan();
-  SetPanel(-35, 14, 260);
-  scan.distance_mm[330] = 241;
-  StepWithScan();
-  assert(left == 30 && !right);
-  SetPanel(-42, 15, 230);
-  scan.distance_mm[318] = 223;
-  StepWithScan();
-  assert(!left && !right && !strcmp(Avoid_GetStatus().state, "blocked"));
 }
 
 static void CheckTurnEdges(void)
@@ -844,6 +837,7 @@ int main(void)
   CheckAngularBypass();
   CheckFarReturns();
   CheckHeldDirection();
+  CheckStartupDirection();
   CheckTurnEdges();
   CheckNearObstacleTurns();
   CheckGapLimit();
