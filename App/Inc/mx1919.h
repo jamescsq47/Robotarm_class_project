@@ -12,6 +12,8 @@
 
 uint8_t MX1919_Init(void);
 void MX1919_SetDuty(int16_t left, int16_t right);
+/* Request direct startup on the next permitted service tick. */
+void MX1919_StartDuty(int16_t left, int16_t right);
 void MX1919_Stop(void);
 void MX1919_Process(uint32_t now);
 int16_t MX1919_GetTarget(uint8_t side);

@@ -158,7 +158,7 @@ static void AvoidStatusReply(SerialLink link)
 static void FormatPathReport(char text[48], AvoidPathReport report)
 {
   static const char *const verdicts[] = {"clear", "unknown", "blocked"};
-  static const char *const evidence[] = {"none", "echo", "no_return", "interpolated", "gap", "history", "far"};
+  static const char *const evidence[] = {"none", "echo", "no_return", "interpolated", "gap", "history", "far", "filtered"};
   const char *verdict = verdicts[report.clearance];
   const char *source = evidence[report.evidence];
   if (report.evidence == AVOID_NO_EVIDENCE) {

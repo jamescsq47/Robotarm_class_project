@@ -21,7 +21,7 @@ static SideState sides[2] = {
   {&htim3, TIM_CHANNEL_3, TIM_CHANNEL_4, 0, 0, 0, 0},
   {&htim2, TIM_CHANNEL_1, TIM_CHANNEL_2, 0, 0, 0, 0}
 };
-static uint8_t initialized;
+static uint8_t initialized, direct_start[2];
 static uint32_t last_service;
 
 static int16_t ClampDuty(int16_t duty)
@@ -64,8 +64,16 @@ uint8_t MX1919_Init(void)
 
 void MX1919_SetDuty(int16_t left, int16_t right)
 {
+  direct_start[0] = direct_start[1] = 0U;
   sides[0].target = ClampDuty(left);
   sides[1].target = ClampDuty(right);
+}
+
+void MX1919_StartDuty(int16_t left, int16_t right)
+{
+  MX1919_SetDuty(left, right);
+  for (uint8_t i = 0U; i < 2U; ++i)
+    direct_start[i] = sides[i].applied == 0 && sides[i].target != 0;
 }
 
 void MX1919_Stop(void)
@@ -74,6 +82,7 @@ void MX1919_Stop(void)
   uint32_t now = HAL_GetTick();
   for (uint8_t i = 0U; i < 2U; ++i)
   {
+    direct_start[i] = 0U;
     sides[i].target = 0;
     Coast(&sides[i], now);
   }
@@ -103,8 +112,13 @@ void MX1919_Process(uint32_t now)
         (uint32_t)(now - side->off_since) < MX1919_REVERSAL_DELAY_MS)
       continue;
 
-    /* Soft start, at most one percentage point per service interval. */
-    if (side->applied < side->target) ++side->applied;
+    /* Direct startup still obeys the reversal delay above. */
+    if (direct_start[i])
+    {
+      side->applied = side->target;
+      direct_start[i] = 0U;
+    }
+    else if (side->applied < side->target) ++side->applied;
     else if (side->applied > side->target) --side->applied;
     side->last_direction = direction;
     uint32_t magnitude = (uint32_t)(side->applied < 0 ?

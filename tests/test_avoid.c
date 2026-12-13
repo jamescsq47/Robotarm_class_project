@@ -25,6 +25,7 @@ const RpScan *Lidar_FreshScan(uint32_t time)
 
 void Lidar_Request(bool start) { lidar_requested = start; }
 void MX1919_SetDuty(int16_t l, int16_t r) { left = l; right = r; }
+void MX1919_StartDuty(int16_t l, int16_t r) { MX1919_SetDuty(l, r); }
 void MX1919_Stop(void) { left = right = applied[0] = applied[1] = 0; }
 
 bool MPU6050_GetSample(uint32_t time, MPU6050_RawData *data, uint32_t *age)
@@ -135,6 +136,8 @@ static void CheckAutoAlignment(void)
   assert(left == 60 && right == 60);
   scan.distance_mm[0] = 300U;
   StepWithScan();
+  assert(!strcmp(Avoid_GetStatus().state, "aligning"));
+  StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && strcmp(Avoid_GetStatus().mode, "radar") == 0);
   assert((left == 0 && right == 80) || (left == 80 && right == 0));
 }
@@ -223,9 +226,9 @@ static void CheckBlockedRecovery(void)
   for (unsigned a = 0; a < RP_BINS; ++a) scan.distance_mm[a] = 2500U;
   StepWithScan();
   assert(left == 0 && right == 0);
-  scan.distance_mm[0] = 300U; /* turning possible, straight still blocked */
+  scan.distance_mm[0] = scan.distance_mm[1] = 300U; /* turning possible, straight still blocked */
   StepWithScan();
-  scan.distance_mm[0] = 2500U;
+  scan.distance_mm[0] = scan.distance_mm[1] = 2500U;
   StepWithScan();
   assert(left == 0 && right == 0);
   StepWithScan();
@@ -402,6 +405,7 @@ static void CheckStartupDirection(void)
         for (int a = 13; a <= 43; ++a) scan.distance_mm[(360 + sign * a) % 360] = 950;
       }
       for (unsigned i = 0; i < 21; ++i) StepWithScan();
+      if (scenario == 1) StepWithScan();
       if (scenario == 0) assert(left == 35 && right == 35);
       else {
         assert(left == (sign < 0 ? 80 : 0) && right == (sign < 0 ? 0 : 80));
@@ -409,6 +413,63 @@ static void CheckStartupDirection(void)
       }
     }
   }
+}
+
+static void CheckEchoSupport(void)
+{
+  for (int sign = -1; sign <= 1; sign += 2) {
+    unsigned a = (360 + sign) % 360;
+    unsigned b = (360 - 2 * sign) % 360;
+    unsigned c = (360 - 3 * sign) % 360;
+    Start(0, 0);
+    scan.distance_mm[a] = 300;
+    scan.distance_mm[c] = 300; /* four degrees apart */
+    StepWithScan();
+    assert(left == 35 && right == 35 && scan.distance_mm[a] == 300);
+    assert(!Avoid_GetDecision().left_deg && !Avoid_GetDecision().right_deg);
+    Start(0, 0);
+    scan.distance_mm[a] = 300;
+    scan.distance_mm[b] = 401; /* outside distance tolerance */
+    StepWithScan();
+    assert(left == 35 && right == 35);
+    Start(0, 0);
+    scan.distance_mm[a] = 300;
+    scan.distance_mm[b] = 400; /* three degrees across zero */
+    StepWithScan();
+    assert(left != right);
+
+    Start(0, 0);
+    scan.distance_mm[a] = 300;
+    StepWithScan();
+    Avoid_Process(now);
+    assert(left == 35 && right == 35);
+    scan.distance_mm[a] = 2500;
+    scan.distance_mm[b] = 300;
+    StepWithScan();
+    assert(left != right);
+    Start(0, 0);
+    scan.distance_mm[a] = 300;
+    StepWithScan();
+    ++scan.frame_id; /* missing scan breaks confirmation */
+    StepWithScan();
+    assert(left == 35 && right == 35);
+    StepWithScan();
+    assert(left != right);
+  }
+  Start(0, 0);
+  scan.distance_mm[60] = scan.distance_mm[61] = 300;
+  StepWithScan();
+  assert(!Avoid_GetDecision().right_deg);
+  Start(0, 0);
+  scan.distance_mm[313] = 300;
+  StepWithScan();
+  assert(left == 35 && right == 35);
+  scan.distance_mm[313] = 2500;
+  StepWithScan();
+  assert(left == 35 && right == 35);
+  scan.distance_mm[0] = 250;
+  StepWithScan();
+  assert(Avoid_GetDecision().paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE);
 }
 
 static void CheckTurnEdges(void)
@@ -438,9 +499,12 @@ static void CheckTurnEdges(void)
     Start(0, 0);
     scan.distance_mm[(360 + sign * 8) % 360] = 300U;
     StepWithScan();
+    assert(left == 35 && right == 35);
+    StepWithScan();
     assert(left == (sign > 0 ? 0 : 80) && right == (sign > 0 ? 80 : 0));
     scan.distance_mm[(360 + sign * 8) % 360] = 2500U;
     scan.distance_mm[(360 + sign * 30) % 360] = 450U;
+    scan.distance_mm[(360 + sign * 31) % 360] = 450U;
     StepWithScan();
     assert(Avoid_GetDecision().edge_near && left != right);
     scan.distance_mm[0] = 140U;
@@ -457,6 +521,8 @@ static void CheckNearObstacleTurns(void)
   assert(left == 35 && right == 35);
 
   scan.distance_mm[8] = 300U;
+  StepWithScan();
+  assert(left == 35 && right == 35);
   StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "driving") == 0);
   assert((left == 0 && right == 80) || (left == 80 && right == 0));
@@ -747,7 +813,7 @@ static void CheckMovingAwayStops(void)
 static void CheckDetourGraceExpires(void)
 {
   Start(0, 2000);
-  scan.distance_mm[0] = 300U; /* Straight preview is blocked, both arcs fit. */
+  scan.distance_mm[0] = scan.distance_mm[1] = 300U; /* Straight preview is blocked, both arcs fit. */
   for (unsigned i = 0; i < 200U; ++i) {
     now += 50U;
     imu_time = now;
@@ -838,6 +904,7 @@ int main(void)
   CheckFarReturns();
   CheckHeldDirection();
   CheckStartupDirection();
+  CheckEchoSupport();
   CheckTurnEdges();
   CheckNearObstacleTurns();
   CheckGapLimit();

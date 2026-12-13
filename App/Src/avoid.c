@@ -46,6 +46,8 @@
 #define YAW_COAST_S 0.20f
 #define STEER_SETTLE_MS 450U
 #define CLUSTER_STEP_MM 100U
+#define SUPPORT_DEG 3U
+#define UNFILTERED_NEAR_MM 250U
 #define OBSTACLE_RANGE_MM 1000U
 #define ARRIVAL_RADIUS_M 0.12f
 #define PROGRESS_PERIOD_MS 5000U
@@ -88,6 +90,9 @@ static AvoidPath clearance_path;
 static bool clearance_align;
 static struct { uint16_t distance[RP_BINS]; uint32_t completed_ms; } start_history[START_HISTORY_FRAMES];
 static uint16_t combined_scan[RP_BINS];
+static uint16_t filtered_mm[RP_BINS], previous_mm[RP_BINS];
+static bool filter_valid;
+static uint32_t filter_frame, filter_ms;
 static bool has_sample;
 static unsigned bias_count;
 static float bias_z;
@@ -166,6 +171,42 @@ void Avoid_Init(void)
   }
 }
 
+static bool MatchesEcho(unsigned r, unsigned other)
+{
+  return other && other <= OBSTACLE_RANGE_MM &&
+         r <= other + CLUSTER_STEP_MM && other <= r + CLUSTER_STEP_MM;
+}
+
+/* Keep the raw scan intact. Only compare independent scans and never
+ * use a side/rear return to validate a point on the edge of the sector. */
+static void FilterScan(const RpScan *scan)
+{
+  if (filter_valid && filter_frame == scan->frame_id) return;
+  bool consecutive = filter_valid && scan->frame_id - filter_frame == 1U &&
+                     scan->completed_ms - filter_ms <= SCAN_MAX_AGE_MS;
+  for (unsigned i = SECTOR_FIRST; i <= SECTOR_LAST; ++i) {
+    unsigned bin = (i + RP_BINS - SCAN_CENTER) % RP_BINS;
+    unsigned r = scan->distance_mm[bin];
+    filtered_mm[bin] = r;
+    if (r <= UNFILTERED_NEAR_MM || r <= start_limit[i] || r > OBSTACLE_RANGE_MM) continue;
+    bool supported = false;
+    for (unsigned j = i - SUPPORT_DEG; j <= i + SUPPORT_DEG; ++j) {
+      if (j < SECTOR_FIRST || j > SECTOR_LAST) continue;
+      unsigned k = (j + RP_BINS - SCAN_CENTER) % RP_BINS;
+      if ((j != i && MatchesEcho(r, scan->distance_mm[k])) ||
+          (consecutive && MatchesEcho(r, previous_mm[k]))) {
+        supported = true;
+        break;
+      }
+    }
+    if (!supported) filtered_mm[bin] = UINT16_MAX; /* excluded from local planning */
+  }
+  for (unsigned i = 0; i < RP_BINS; ++i) previous_mm[i] = scan->distance_mm[i];
+  filter_frame = scan->frame_id;
+  filter_ms = scan->completed_ms;
+  filter_valid = true;
+}
+
 static uint16_t PlanningRange(PathRanges ranges, unsigned bin)
 {
   if (bin > SECTOR_LAST - SCAN_CENTER && bin < RP_BINS + SECTOR_FIRST - SCAN_CENTER) return 0U;
@@ -198,6 +239,7 @@ static AvoidPathReport CheckEnvelope(const uint16_t *envelope, PathRanges ranges
     if (measured == OBSTACLE_RANGE_MM) {
       if (ranges.sampled == NULL) ray.evidence = AVOID_HISTORY_RANGE;
       else if (ranges.distance_mm[bin] == 0U) ray.evidence = AVOID_NO_RETURN;
+      else if (ranges.distance_mm[bin] == UINT16_MAX) ray.evidence = AVOID_FILTERED;
       else if (ranges.distance_mm[bin] > OBSTACLE_RANGE_MM) ray.evidence = AVOID_OUT_OF_RANGE;
     }
     if (measured != 0U && measured <= reach) {
@@ -231,12 +273,12 @@ static AvoidPathReport CheckEnvelope(const uint16_t *envelope, PathRanges ranges
 
 /* Group real echoes across the 359/0 seam. Never turn a no-return
  * placeholder into a wall. History is used only for geometric clearance. */
-static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
+static void MeasureObstacle(AvoidDecision *report)
 {
   unsigned first = 0U, last = 0U, previous = 0U, nearest = UINT16_MAX;
   unsigned best = UINT16_MAX;
   for (unsigned i = SECTOR_FIRST; i <= SECTOR_LAST + 1U; ++i) {
-    unsigned r = i <= SECTOR_LAST ? scan->distance_mm[(i + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
+    unsigned r = i <= SECTOR_LAST ? filtered_mm[(i + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
     /* Clip before grouping, so a distant surface cannot trigger or widen
      * a turn. Keep raw ranges intact for collision checks and diagnostics. */
     bool far = r > OBSTACLE_RANGE_MM;
@@ -257,7 +299,7 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
     if (first && (!r || i - last > MAX_GAP_DEG + 1U || r > previous + CLUSTER_STEP_MM || previous > r + CLUSTER_STEP_MM)) {
       /* A farther surface behind a closer edge is background. */
       unsigned before = first > SECTOR_FIRST
-                        ? scan->distance_mm[(first - 1U + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
+                        ? filtered_mm[(first - 1U + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
       unsigned after = last + 1U == i ? r : 0U;
       bool background = (before && before + CLUSTER_STEP_MM < nearest) ||
                         (after && after + CLUSTER_STEP_MM < nearest);
@@ -296,7 +338,7 @@ static void EvaluatePaths(AvoidDecision *report, const RpScan *scan, PathRanges 
   };
   for (AvoidPath path = AVOID_STRAIGHT; path < AVOID_PATH_COUNT; ++path)
     report->paths[path] = CheckEnvelope(limit[path], ranges);
-  MeasureObstacle(report, scan);
+  MeasureObstacle(report);
 }
 
 static float Wrap(float radians)
@@ -471,6 +513,7 @@ static void Begin(uint32_t now)
   switch_votes = 0U;
   state = CALIBRATING;
   started_ms = now;
+  filter_valid = false;
   frame_id = scan_period_ms = 0U;
   decision = (AvoidDecision){.rejoin_path = AVOID_PATH_COUNT};
   history_count = history_next = 0U;
@@ -625,8 +668,11 @@ static void ApplyPath(AvoidPath path, uint32_t now)
     progress_ms = now;
     progress_remaining = remaining;
   }
-  if (path == AVOID_STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
-  else MX1919_SetDuty(path == AVOID_LEFT ? 0 : TURN_OUTER_DUTY, path == AVOID_RIGHT ? 0 : TURN_OUTER_DUTY);
+  int16_t duty = path == AVOID_STRAIGHT ? STRAIGHT_DUTY : TURN_OUTER_DUTY;
+  int16_t left = path == AVOID_LEFT ? 0 : duty;
+  int16_t right = path == AVOID_RIGHT ? 0 : duty;
+  if (state == WAIT_CLEAR || state == BLOCKED) MX1919_StartDuty(left, right);
+  else MX1919_SetDuty(left, right);
   if (path != AVOID_STRAIGHT) settling = false;
   else if (previous_path != AVOID_STRAIGHT) {
     settling = true;
@@ -680,7 +726,7 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
 
   AvoidPath latest_path = AVOID_STRAIGHT, path = AVOID_STRAIGHT;
   bool latest_align, align;
-  PathRanges ranges = {scan->distance_mm, scan->sampled};
+  PathRanges ranges = {filtered_mm, scan->sampled};
   EvaluatePaths(&decision, scan, ranges);
   AvoidClearance latest = ChooseStartup(ranges, &decision, &latest_path, &latest_align);
   if (latest == AVOID_OBSTACLE) {
@@ -721,7 +767,7 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
   if (align) {
     align_started_ms = now;
     ImuPose_CalibrateForwardAuto(now);
-    MX1919_SetDuty(ALIGN_DUTY, ALIGN_DUTY);
+    MX1919_StartDuty(ALIGN_DUTY, ALIGN_DUTY);
     state = ALIGNING;
   } else {
     if (needs_alignment && !radar_only) UseRadarOnly();
@@ -781,6 +827,7 @@ void Avoid_Process(uint32_t now)
     if (start_expired) Halt(RADAR_LOST);
     return;
   }
+  FilterScan(scan);
   if (state == WAIT_RADAR) {
     state = WAIT_CLEAR;
     clearance_started_ms = now;
@@ -791,7 +838,7 @@ void Avoid_Process(uint32_t now)
   }
   if (state == ALIGNING) {
     if (!decision.has_frame || decision.frame_id != scan->frame_id)
-      EvaluatePaths(&decision, scan, (PathRanges){scan->distance_mm, scan->sampled});
+      EvaluatePaths(&decision, scan, (PathRanges){filtered_mm, scan->sampled});
     AvoidClearance straight = decision.paths[AVOID_STRAIGHT].clearance;
     bool start_turn = AllowsRadarOnly() && decision.span_deg >= TURN_SPAN_DEG;
     if (straight != AVOID_CLEAR || start_turn) {
@@ -820,7 +867,7 @@ void Avoid_Process(uint32_t now)
   frame_id = scan->frame_id;
   scan_period_ms = scan->period_ms;
   AvoidPath path;
-  PathRanges ranges = {scan->distance_mm, scan->sampled};
+  PathRanges ranges = {filtered_mm, scan->sampled};
   if (!decision.has_frame || decision.frame_id != scan->frame_id || decision.combined)
     EvaluatePaths(&decision, scan, ranges);
   AvoidClearance result = ChoosePath(ranges, &decision, &path);
