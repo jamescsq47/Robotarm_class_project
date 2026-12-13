@@ -15,6 +15,27 @@ typedef struct {
   uint32_t remaining_mm;
 } AvoidStatus;
 
+typedef enum { AVOID_STRAIGHT, AVOID_LEFT, AVOID_RIGHT, AVOID_PATH_COUNT } AvoidPath;
+typedef enum { AVOID_CLEAR, AVOID_UNKNOWN, AVOID_OBSTACLE } AvoidClearance;
+typedef enum {
+  AVOID_NO_EVIDENCE, AVOID_ECHO, AVOID_NO_RETURN, AVOID_INTERPOLATED, AVOID_GAP, AVOID_HISTORY_RANGE
+} AvoidEvidence;
+
+typedef struct {
+  AvoidClearance clearance;
+  AvoidEvidence evidence;
+  int16_t bearing_deg;
+  uint16_t range_mm, limit_mm, space_mm;
+} AvoidPathReport;
+
+typedef struct {
+  AvoidPathReport paths[AVOID_PATH_COUNT], rejoin;
+  AvoidPath rejoin_path;
+  uint32_t frame_id, completed_ms;
+  bool has_frame, combined;
+  const char *state, *action;
+} AvoidDecision;
+
 void Avoid_Init(void);
 void Avoid_Start(int16_t heading_deg, uint32_t now);
 void Avoid_Goto(int16_t x_mm, int16_t y_mm, uint32_t now);
@@ -22,3 +43,4 @@ void Avoid_Stop(void);
 void Avoid_Process(uint32_t now);
 bool Avoid_IsActive(void);
 AvoidStatus Avoid_GetStatus(void);
+AvoidDecision Avoid_GetDecision(void);

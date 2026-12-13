@@ -452,7 +452,7 @@ static void TestAvoidCommands(void)
   assert(strcmp(pc, "ERR CAR_BUSY\r\n") == 0);
   Send(&huart3, "car stop\r\n");
   Send(&huart3, "avoid goto 2000 0\r\n");
-  assert(strcmp(pc, "OK AVOID_GOTO\r\n") == 0);
+  assert(strstr(pc, "OK AVOID_GOTO\r\n") == pc);
   Send(&huart3, "avoid status\r\n");
   assert(strstr(pc, "state=calibrating") && strstr(pc, "goal_mm=2000,0 remaining_mm=2000"));
   assert(MX1919_GetTarget(0U) == 0 && MX1919_GetTarget(1U) == 0);
@@ -468,20 +468,30 @@ static void TestAvoidCommands(void)
   Send(&huart3, "avoid status\r\n");
   assert(strstr(pc, "state=calibrating") && strstr(pc, "target_deg=-25"));
   Send(&huart3, "!");
-  assert(strcmp(pc, "OK STOP\r\n") == 0);
+  assert(strstr(pc, "OK STOP\r\n") == pc);
   Send(&huart3, "\r\n");
   Send(&huart3, "avoid status\r\n");
   assert(strstr(pc, "state=idle") && MX1919_GetTarget(0U) == 0 && MX1919_GetTarget(1U) == 0);
 
   Send(&huart3, "avoid start\r\n");
-  assert(strcmp(pc, "OK AVOID_START\r\n") == 0);
+  assert(strstr(pc, "OK AVOID_START\r\n"
+                    "DATA AVOID_DECISION state=calibrating action=stop frame=none\r\n") == pc);
   Send(&huart3, "lidar stop\r\n");
   Send(&huart3, "avoid status\r\n");
   assert(strstr(pc, "state=idle"));
 
   Send(&huart3, "avoid start\r\n");
+  pc[0] = '\0';
+  Step(100U);
+  assert(pc[0] == '\0');
+  Step(100U);
+  assert(strstr(pc, "DATA AVOID_DECISION state=calibrating action=stop frame=none\r\n") == pc);
   Send(&huart3, "avoid stop\r\n");
-  assert(strcmp(pc, "OK AVOID_STOP\r\n") == 0);
+  assert(strstr(pc, "OK AVOID_STOP\r\n"
+                    "DATA AVOID_DECISION state=idle action=stop frame=none\r\n") == pc);
+  pc[0] = '\0';
+  Step(200U);
+  assert(pc[0] == '\0');
   Send(&huart3, "avoid status\r\n");
   assert(strstr(pc, "state=idle"));
 }
@@ -497,7 +507,7 @@ static void TestImuPoseCommands(void)
   Send(&huart3, "imu cal still\r\n");
   assert(strcmp(pc, "OK IMU_CAL_STILL\r\n") == 0);
   Send(&huart3, "avoid start\r\n");
-  assert(strcmp(pc, "OK AVOID_START\r\n") == 0);
+  assert(strstr(pc, "OK AVOID_START\r\n") == pc);
   Send(&huart3, "avoid stop\r\n");
   Send(&huart3, "imu cal still\r\n");
   assert(strcmp(pc, "OK IMU_CAL_STILL\r\n") == 0);
@@ -505,7 +515,7 @@ static void TestImuPoseCommands(void)
   Send(&huart3, "imu pose\r\n");
   assert(strstr(pc, "cal=ready fresh=1 up=1 up_z_milli=1000 axes=unset yaw_valid=1 yaw_cdeg=0"));
   Send(&huart3, "avoid goto 2000 0\r\n");
-  assert(strcmp(pc, "OK AVOID_GOTO\r\n") == 0);
+  assert(strstr(pc, "OK AVOID_GOTO\r\n") == pc);
   Send(&huart3, "avoid stop\r\n");
   Send(&huart3, "imu cal forward\r\n");
   assert(strcmp(pc, "OK IMU_CAL_FORWARD\r\n") == 0);

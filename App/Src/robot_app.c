@@ -15,6 +15,7 @@
 
 #define FRAME_BATCH 30U
 #define PI_MONITOR_DEPTH 4U
+#define AVOID_MONITOR_INTERVAL_MS 200U
 
 typedef struct {
   uint16_t distance[RP_BINS];
@@ -34,6 +35,9 @@ static char pi_monitor_queue[PI_MONITOR_DEPTH][SERIAL_LINE_SIZE];
 static uint8_t pi_monitor_head, pi_monitor_count;
 static uint32_t pi_monitor_dropped;
 static bool pi_monitor_enabled;
+static bool avoid_monitor_enabled;
+static uint32_t avoid_report_ms;
+static const char *avoid_report_state, *avoid_report_action;
 
 static void RecordPiLine(const char *line)
 {
@@ -148,6 +152,59 @@ static void AvoidStatusReply(SerialLink link)
       (unsigned long)status.distance_mm, status.mode, (unsigned long)status.scan_period_ms);
   }
   (void)Serial_Send(link, text);
+}
+
+static void FormatPathReport(char text[48], AvoidPathReport report)
+{
+  static const char *const verdicts[] = {"clear", "unknown", "blocked"};
+  static const char *const evidence[] = {"none", "echo", "no_return", "interpolated", "gap", "history"};
+  const char *verdict = verdicts[report.clearance];
+  const char *source = evidence[report.evidence];
+  if (report.evidence == AVOID_NO_EVIDENCE) {
+    (void)snprintf(text, 48U, "%s", verdict);
+  } else if (report.evidence == AVOID_GAP) {
+    (void)snprintf(text, 48U, "%s@%+ddeg:%s/%u.%ucm", verdict, (int)report.bearing_deg, source,
+                   (unsigned)report.limit_mm / 10U, (unsigned)report.limit_mm % 10U);
+  } else {
+    (void)snprintf(text, 48U, "%s@%+ddeg:%s=%u.%u/%u.%ucm",
+                   verdict, (int)report.bearing_deg, source,
+                   (unsigned)report.range_mm / 10U, (unsigned)report.range_mm % 10U,
+                   (unsigned)report.limit_mm / 10U, (unsigned)report.limit_mm % 10U);
+  }
+}
+
+static void ProcessAvoidMonitor(uint32_t now)
+{
+  if (!avoid_monitor_enabled || exports[LINK_PC].active || !Serial_CanWrite(LINK_PC)) return;
+  AvoidDecision report = Avoid_GetDecision();
+  bool active = Avoid_IsActive();
+  if (active && report.state == avoid_report_state &&
+      strcmp(report.action, avoid_report_action) == 0 && now - avoid_report_ms < AVOID_MONITOR_INTERVAL_MS) return;
+
+  char text[SERIAL_TX_SIZE];
+  if (!report.has_frame) {
+    (void)snprintf(text, sizeof(text), "DATA AVOID_DECISION state=%s action=%s frame=none\r\n",
+                   report.state, report.action);
+  } else {
+    char straight[48], left[48], right[48], rejoin[48];
+    FormatPathReport(straight, report.paths[AVOID_STRAIGHT]);
+    FormatPathReport(left, report.paths[AVOID_LEFT]);
+    FormatPathReport(right, report.paths[AVOID_RIGHT]);
+    FormatPathReport(rejoin, report.rejoin);
+    const char *rejoin_label = report.rejoin_path == AVOID_LEFT ? " rejoin_left=" : " rejoin_right=";
+    bool checked_rejoin = report.rejoin_path != AVOID_PATH_COUNT;
+    (void)snprintf(text, sizeof(text),
+                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s\r\n",
+                   report.state, report.action, (unsigned long)report.frame_id,
+                   (unsigned long)(now - report.completed_ms), report.combined ? "history" : "frame",
+                   straight, left, right, checked_rejoin ? rejoin_label : "", checked_rejoin ? rejoin : "");
+  }
+  if (Serial_Send(LINK_PC, text)) {
+    avoid_report_ms = now;
+    avoid_report_state = report.state;
+    avoid_report_action = report.action;
+    avoid_monitor_enabled = active;
+  }
 }
 
 static void ImuStatus(SerialLink link, uint32_t now)
@@ -343,9 +400,13 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
         (void)Serial_Send(link, "ERR CAR_BUSY\r\n");
       } else if (cmd->kind == CMD_AVOID_GOTO) {
         Avoid_Goto(cmd->values[0], cmd->values[1], now);
+        avoid_monitor_enabled = true;
+        avoid_report_state = NULL;
         (void)Serial_Send(link, "OK AVOID_GOTO\r\n");
       } else {
         Avoid_Start(cmd->values[0], now);
+        avoid_monitor_enabled = true;
+        avoid_report_state = NULL;
         (void)Serial_Send(link, "OK AVOID_START\r\n");
       }
       break;
@@ -488,7 +549,6 @@ void RobotApp_Process(void)
   PollControl(LINK_PI);
   ProcessExport(LINK_PC);
   ProcessExport(LINK_PI);
-  ProcessPiMonitor();
 
   const char *line;
   LineResult received = Serial_ReadLine(LINK_ZIGBEE, HAL_GetTick(), &line);
@@ -509,6 +569,8 @@ void RobotApp_Process(void)
   CheckEmergency();
   Avoid_Process(HAL_GetTick());
   CheckEmergency();
+  ProcessAvoidMonitor(HAL_GetTick());
+  ProcessPiMonitor();
   (void)HAL_IWDG_Refresh(&hiwdg);
 }
 

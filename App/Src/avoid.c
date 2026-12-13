@@ -17,7 +17,8 @@
 #define PATH_STEP_MM 15U
 #define WHEEL_TRACK_MM 200.0f
 #define TURN_CHECK_DEG 12U
-#define REJOIN_CHECK_DEG 90U
+/* Include the residual turn while the two PWM outputs ramp back to straight duty. */
+#define REJOIN_CHECK_DEG 105U
 #define TURN_STEP_DEG 3U
 #define SCAN_MAX_AGE_MS 250U
 #define IMU_MAX_AGE_MS 150U
@@ -29,7 +30,7 @@
 #define ALIGN_TIMEOUT_MS 1200U
 #define ALIGN_DUTY 60
 #define ALIGN_BUFFER_SAMPLES 32U
-#define STRAIGHT_DUTY 25
+#define STRAIGHT_DUTY 35
 #define TURN_OUTER_DUTY 60
 #define SCAN_CENTER 180U
 #define FRONT_HALF_DEG 90U
@@ -46,8 +47,10 @@ typedef enum {
   IDLE, CALIBRATING, WAIT_RADAR, WAIT_CLEAR, ALIGNING, DRIVING, BLOCKED, SCAN_UNKNOWN, RADAR_LOST, IMU_LOST,
   ALIGN_FAILED, ARRIVED, NO_PROGRESS, GOAL_MISSED
 } State;
-typedef enum { STRAIGHT, LEFT, RIGHT, PATH_COUNT } Path;
-typedef enum { CLEAR, UNKNOWN, OBSTACLE } Clearance;
+static const char *const state_names[] = {
+  "idle", "calibrating", "wait_radar", "wait_clear", "aligning", "driving", "blocked", "scan_unknown", "radar_lost", "imu_lost",
+  "align_failed", "arrived", "no_progress", "goal_missed"
+};
 typedef struct {
   const uint16_t *distance_mm;
   const uint8_t *sampled;
@@ -56,15 +59,16 @@ typedef struct {
 /* For each path and bearing, the farthest point reached by the safety
  * envelope. A separate limit for the starting footprint identifies newly
  * swept space, where the scan must provide evidence of clearance. */
-static uint16_t start_limit[RP_BINS], limit[PATH_COUNT][RP_BINS];
+static uint16_t start_limit[RP_BINS], limit[AVOID_PATH_COUNT][RP_BINS];
 static uint16_t rejoin_limit[2][RP_BINS];
 static float ray_cos[RP_BINS], ray_sin[RP_BINS];
 static State state;
-static Path previous_path, bypass_path;
+static AvoidPath previous_path, bypass_path;
+static AvoidDecision decision;
 static uint32_t started_ms, sample_ms, frame_id, scan_period_ms;
 static uint32_t clearance_started_ms;
 static unsigned clearance_count, history_count, history_next;
-static Path clearance_path;
+static AvoidPath clearance_path;
 static bool clearance_align;
 static struct { uint16_t distance[RP_BINS]; uint32_t completed_ms; } start_history[START_HISTORY_FRAMES];
 static uint16_t combined_scan[RP_BINS];
@@ -127,21 +131,21 @@ void Avoid_Init(void)
     ray_cos[i] = cosf(angle);
     ray_sin[i] = sinf(angle);
     start_limit[i] = RayLimit(LIDAR_FORWARD_MM, 0.0f, ray_cos[i], ray_sin[i], turn_clearance);
-    for (unsigned path = 0; path < PATH_COUNT; ++path) limit[path][i] = start_limit[i];
-    for (Path path = LEFT; path <= RIGHT; ++path) rejoin_limit[path - LEFT][i] = start_limit[i];
+    for (unsigned path = 0; path < AVOID_PATH_COUNT; ++path) limit[path][i] = start_limit[i];
+    for (AvoidPath path = AVOID_LEFT; path <= AVOID_RIGHT; ++path) rejoin_limit[path - AVOID_LEFT][i] = start_limit[i];
   }
   for (unsigned travel = PATH_STEP_MM; travel <= STRAIGHT_LOOKAHEAD_MM; travel += PATH_STEP_MM) {
-    IncludeFootprint(limit[STRAIGHT], (float)travel, 0.0f, 0.0f, straight_clearance);
+    IncludeFootprint(limit[AVOID_STRAIGHT], (float)travel, 0.0f, 0.0f, straight_clearance);
   }
-  for (Path path = LEFT; path <= RIGHT; ++path) {
+  for (AvoidPath path = AVOID_LEFT; path <= AVOID_RIGHT; ++path) {
     /* The inside wheel coasts. Cover the nominal pivot and a wider sweep. */
     for (unsigned angle = TURN_STEP_DEG; angle <= REJOIN_CHECK_DEG; angle += TURN_STEP_DEG) {
       float turn = angle * RAD_PER_DEG;
-      float side = path == RIGHT ? -1.0f : 1.0f;
+      float side = path == AVOID_RIGHT ? -1.0f : 1.0f;
       for (float radius = 0.5f * WHEEL_TRACK_MM; radius <= WHEEL_TRACK_MM; radius += 0.5f * WHEEL_TRACK_MM) {
         float x = radius * sinf(turn), y = side * radius * (1.0f - cosf(turn));
         if (angle <= TURN_CHECK_DEG) IncludeFootprint(limit[path], x, y, side * turn, turn_clearance);
-        IncludeFootprint(rejoin_limit[path - LEFT], x, y, side * turn, turn_clearance);
+        IncludeFootprint(rejoin_limit[path - AVOID_LEFT], x, y, side * turn, turn_clearance);
       }
     }
   }
@@ -161,20 +165,32 @@ static uint16_t ReadRay(PathRanges ranges, unsigned ray)
   return PlanningRange(ranges, (ray + RP_BINS - SCAN_CENTER) % RP_BINS);
 }
 
-static Clearance CheckEnvelope(Path path, const uint16_t *envelope, PathRanges ranges, uint16_t *space)
+static AvoidPathReport CheckEnvelope(AvoidPath path, const uint16_t *envelope, PathRanges ranges)
 {
-  *space = UINT16_MAX;
-  bool missing = false;
+  AvoidPathReport best = {.clearance = AVOID_CLEAR, .space_mm = UINT16_MAX};
+  AvoidPathReport gap = {.clearance = AVOID_UNKNOWN};
   /* Wiring occludes the sides. Straight motion gains no new swept space
    * outside this sector. Turns can enter that space and still check it. */
-  unsigned first = path == STRAIGHT ? SCAN_CENTER - STRAIGHT_SCAN_HALF_DEG : 0U;
-  unsigned end = path == STRAIGHT ? SCAN_CENTER + STRAIGHT_SCAN_HALF_DEG + 1U : RP_BINS;
+  unsigned first = path == AVOID_STRAIGHT ? SCAN_CENTER - STRAIGHT_SCAN_HALF_DEG : 0U;
+  unsigned end = path == AVOID_STRAIGHT ? SCAN_CENTER + STRAIGHT_SCAN_HALF_DEG + 1U : RP_BINS;
   for (unsigned i = first; i < end; ++i) {
     uint16_t reach = envelope[i];
     bool rear = i < SCAN_CENTER - FRONT_HALF_DEG || i > SCAN_CENTER + FRONT_HALF_DEG;
     if (rear && reach <= start_limit[i]) continue;
+    unsigned bin = (i + RP_BINS - SCAN_CENTER) % RP_BINS;
     uint16_t measured = ReadRay(ranges, i);
-    if (measured != 0U && measured <= reach) return OBSTACLE;
+    AvoidPathReport ray = {
+      .clearance = AVOID_CLEAR, .bearing_deg = (int16_t)((int)i - (int)SCAN_CENTER), .limit_mm = reach,
+      .range_mm = measured, .evidence = AVOID_ECHO
+    };
+    if (measured == NO_RETURN_LOOKAHEAD_MM) {
+      if (ranges.sampled == NULL) ray.evidence = AVOID_HISTORY_RANGE;
+      else if (ranges.distance_mm[bin] == 0U) ray.evidence = AVOID_NO_RETURN;
+    }
+    if (measured != 0U && measured <= reach) {
+      ray.clearance = AVOID_OBSTACLE;
+      return ray;
+    }
     if (reach <= start_limit[i]) continue;
     if (measured == 0U) {
       /* A small gap can borrow the bounded clearance on either side. */
@@ -184,19 +200,30 @@ static Clearance CheckEnvelope(Path path, const uint16_t *envelope, PathRanges r
       uint16_t a = ReadRay(ranges, left), b = ReadRay(ranges, right);
       measured = a < b ? a : b;
       if (measured <= reach) {
-        missing = true;
+        if (gap.evidence == AVOID_NO_EVIDENCE) {
+          gap.bearing_deg = ray.bearing_deg;
+          gap.limit_mm = reach;
+          gap.evidence = AVOID_GAP;
+        }
         continue;
       }
+      ray.range_mm = measured;
+      ray.evidence = AVOID_INTERPOLATED;
     }
-    uint16_t slack = measured - reach;
-    if (slack < *space) *space = slack;
+    ray.space_mm = measured - reach;
+    if (ray.space_mm < best.space_mm) best = ray;
   }
-  return missing ? UNKNOWN : CLEAR;
+  return gap.evidence != AVOID_NO_EVIDENCE ? gap : best;
 }
 
-static Clearance PathClear(Path path, PathRanges ranges, uint16_t *space)
+static void EvaluatePaths(AvoidDecision *report, const RpScan *scan, PathRanges ranges)
 {
-  return CheckEnvelope(path, limit[path], ranges, space);
+  *report = (AvoidDecision){
+    .has_frame = true, .combined = ranges.distance_mm == combined_scan, .rejoin_path = AVOID_PATH_COUNT,
+    .frame_id = scan->frame_id, .completed_ms = scan->completed_ms
+  };
+  for (AvoidPath path = AVOID_STRAIGHT; path < AVOID_PATH_COUNT; ++path)
+    report->paths[path] = CheckEnvelope(path, limit[path], ranges);
 }
 
 static float Wrap(float radians)
@@ -207,23 +234,23 @@ static float Wrap(float radians)
   return radians;
 }
 
-static Clearance ChoosePath(PathRanges ranges, Path *chosen)
+static AvoidClearance ChoosePath(PathRanges ranges, AvoidDecision *report, AvoidPath *chosen)
 {
   float error = Wrap(target_heading - heading) / RAD_PER_DEG;
   float best = -100000.0f;
   bool found = false;
-  uint16_t straight_space;
-  Clearance straight = PathClear(STRAIGHT, ranges, &straight_space);
-  bool straight_clear = straight == CLEAR;
-  if (straight_clear && bypass_path != STRAIGHT) {
+  AvoidClearance straight = report->paths[AVOID_STRAIGHT].clearance;
+  bool straight_clear = straight == AVOID_CLEAR;
+  if (straight_clear && bypass_path != AVOID_STRAIGHT) {
     /* Keep rolling past the obstacle until the turn back also has room. */
-    Path rejoin = bypass_path == LEFT ? RIGHT : LEFT;
-    uint16_t space;
-    if (CheckEnvelope(rejoin, rejoin_limit[rejoin - LEFT], ranges, &space) != CLEAR) {
-      *chosen = STRAIGHT;
-      return CLEAR;
+    AvoidPath rejoin = bypass_path == AVOID_LEFT ? AVOID_RIGHT : AVOID_LEFT;
+    report->rejoin_path = rejoin;
+    report->rejoin = CheckEnvelope(rejoin, rejoin_limit[rejoin - AVOID_LEFT], ranges);
+    if (report->rejoin.clearance != AVOID_CLEAR) {
+      *chosen = AVOID_STRAIGHT;
+      return AVOID_CLEAR;
     }
-    bypass_path = STRAIGHT;
+    bypass_path = AVOID_STRAIGHT;
   }
   if (has_goal) {
     if (!straight_clear) {
@@ -231,41 +258,33 @@ static Clearance ChoosePath(PathRanges ranges, Path *chosen)
     } else {
       /* Once the forward corridor opens, rejoin the goal bearing as soon
        * as the corresponding turn is clear. Then finish driving straight. */
-      Path toward_goal = error > 0.0f ? LEFT : RIGHT;
-      uint16_t space;
-      *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && PathClear(toward_goal, ranges, &space) == CLEAR
-                ? toward_goal : STRAIGHT;
-      return CLEAR;
+      AvoidPath toward_goal = error > 0.0f ? AVOID_LEFT : AVOID_RIGHT;
+      *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && report->paths[toward_goal].clearance == AVOID_CLEAR
+                ? toward_goal : AVOID_STRAIGHT;
+      return AVOID_CLEAR;
     }
   }
-  Path preferred = bypass_path != STRAIGHT ? bypass_path : previous_path;
-  if (!straight_clear && preferred != STRAIGHT) {
-    uint16_t space;
-    if (PathClear(preferred, ranges, &space) == CLEAR) {
+  AvoidPath preferred = bypass_path != AVOID_STRAIGHT ? bypass_path : previous_path;
+  if (!straight_clear && preferred != AVOID_STRAIGHT) {
+    if (report->paths[preferred].clearance == AVOID_CLEAR) {
       *chosen = preferred;
-      if (state == DRIVING && straight == OBSTACLE) bypass_path = preferred;
-      return CLEAR;
+      if (state == DRIVING && straight == AVOID_OBSTACLE) bypass_path = preferred;
+      return AVOID_CLEAR;
     }
   }
-  bool uncertain = straight == UNKNOWN;
-  for (Path path = STRAIGHT; path < PATH_COUNT; ++path) {
-    uint16_t space;
-    if (path == STRAIGHT) {
-      if (!straight_clear) continue;
-      space = straight_space;
-    } else {
-      Clearance result = PathClear(path, ranges, &space);
-      if (result == UNKNOWN) uncertain = true;
-      if (result != CLEAR) continue;
-    }
+  bool uncertain = straight == AVOID_UNKNOWN;
+  for (AvoidPath path = AVOID_STRAIGHT; path < AVOID_PATH_COUNT; ++path) {
+    AvoidPathReport candidate = report->paths[path];
+    if (candidate.clearance == AVOID_UNKNOWN) uncertain = true;
+    if (candidate.clearance != AVOID_CLEAR) continue;
     /* Score a short piece of the path for heading, reserve full lookahead
      * for the obstacle check. Prefer continuing the same side in a tie. */
     float steer_deg = has_goal ? 10.0f : 18.0f;
-    float change = path == LEFT ? steer_deg : (path == RIGHT ? -steer_deg : 0.0f);
+    float change = path == AVOID_LEFT ? steer_deg : (path == AVOID_RIGHT ? -steer_deg : 0.0f);
     float score = -fabsf(error - change);
-    if (path != STRAIGHT) score -= 2.0f;
+    if (path != AVOID_STRAIGHT) score -= 2.0f;
     if (path == previous_path) score += 1.5f;
-    score += .004f * fminf(space, 500.0f);
+    score += .004f * fminf(candidate.space_mm, 500.0f);
     if (!found || score > best) {
       best = score;
       *chosen = path;
@@ -273,10 +292,10 @@ static Clearance ChoosePath(PathRanges ranges, Path *chosen)
     }
   }
   if (found) {
-    if (state == DRIVING && straight == OBSTACLE) bypass_path = *chosen;
-    return CLEAR;
+    if (state == DRIVING && straight == AVOID_OBSTACLE) bypass_path = *chosen;
+    return AVOID_CLEAR;
   }
-  return uncertain ? UNKNOWN : OBSTACLE;
+  return uncertain ? AVOID_UNKNOWN : AVOID_OBSTACLE;
 }
 
 static void Halt(State next)
@@ -292,6 +311,7 @@ static void Begin(uint32_t now)
   state = CALIBRATING;
   started_ms = now;
   frame_id = scan_period_ms = 0U;
+  decision = (AvoidDecision){.rejoin_path = AVOID_PATH_COUNT};
   history_count = history_next = 0U;
   clearance_count = 0U;
   bias_count = 0U;
@@ -301,7 +321,7 @@ static void Begin(uint32_t now)
   heading = distance = speed = x_m = y_m = 0.0f;
   previous_ax = previous_yaw_rate = 0.0f;
   has_sample = false;
-  previous_path = bypass_path = STRAIGHT;
+  previous_path = bypass_path = AVOID_STRAIGHT;
   detour_grace = false;
   if (Lidar_FreshScan(now) == NULL) Lidar_Request(true);
 }
@@ -437,31 +457,30 @@ static void UseRadarOnly(void)
   state = WAIT_RADAR;
 }
 
-static void ApplyPath(Path path, uint32_t now)
+static void ApplyPath(AvoidPath path, uint32_t now)
 {
   if (state != DRIVING) {
     progress_ms = now;
     progress_remaining = remaining;
   }
-  if (path == STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
-  else MX1919_SetDuty(path == LEFT ? 0 : TURN_OUTER_DUTY, path == RIGHT ? 0 : TURN_OUTER_DUTY);
+  if (path == AVOID_STRAIGHT) MX1919_SetDuty(STRAIGHT_DUTY, STRAIGHT_DUTY);
+  else MX1919_SetDuty(path == AVOID_LEFT ? 0 : TURN_OUTER_DUTY, path == AVOID_RIGHT ? 0 : TURN_OUTER_DUTY);
   previous_path = path;
   state = DRIVING;
 }
 
-static Clearance ChooseStartup(PathRanges ranges, Path *path, bool *align)
+static AvoidClearance ChooseStartup(PathRanges ranges, AvoidDecision *report, AvoidPath *path, bool *align)
 {
   *align = false;
   if (needs_alignment && !radar_only) {
-    uint16_t space;
-    Clearance straight = PathClear(STRAIGHT, ranges, &space);
-    if (straight == CLEAR) {
-      *path = STRAIGHT;
+    AvoidClearance straight = report->paths[AVOID_STRAIGHT].clearance;
+    if (straight == AVOID_CLEAR) {
+      *path = AVOID_STRAIGHT;
       *align = true;
     }
-    if (straight != OBSTACLE || !AllowsRadarOnly()) return straight;
+    if (straight != AVOID_OBSTACLE || !AllowsRadarOnly()) return straight;
   }
-  return ChoosePath(ranges, path);
+  return ChoosePath(ranges, report, path);
 }
 
 static void CombineStationaryScans(PathRanges ranges, uint32_t completed_ms, uint32_t now)
@@ -490,16 +509,23 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
   frame_id = scan->frame_id;
   scan_period_ms = scan->period_ms;
 
-  Path latest_path, path;
+  AvoidPath latest_path = AVOID_STRAIGHT, path = AVOID_STRAIGHT;
   bool latest_align, align;
   PathRanges ranges = {scan->distance_mm, scan->sampled};
-  Clearance latest = ChooseStartup(ranges, &latest_path, &latest_align);
-  if (latest == OBSTACLE) {
+  EvaluatePaths(&decision, scan, ranges);
+  AvoidClearance latest = ChooseStartup(ranges, &decision, &latest_path, &latest_align);
+  if (latest == AVOID_OBSTACLE) {
     Halt(BLOCKED);
     return;
   }
   CombineStationaryScans(ranges, scan->completed_ms, now);
-  if (ChooseStartup((PathRanges){.distance_mm = combined_scan}, &path, &align) != CLEAR) {
+  PathRanges history = {.distance_mm = combined_scan};
+  AvoidDecision combined;
+  EvaluatePaths(&combined, scan, history);
+  AvoidClearance combined_result = ChooseStartup(history, &combined, &path, &align);
+  if (latest == AVOID_CLEAR && (combined_result != AVOID_CLEAR || latest_path != path || latest_align != align))
+    decision = combined;
+  if (combined_result != AVOID_CLEAR) {
     clearance_count = 0U;
     return;
   }
@@ -510,7 +536,7 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
     return;
   }
   if (clearance_count < CLEARANCE_FRAMES) ++clearance_count;
-  if (clearance_count < CLEARANCE_FRAMES || latest != CLEAR || latest_path != path || latest_align != align) return;
+  if (clearance_count < CLEARANCE_FRAMES || latest != AVOID_CLEAR || latest_path != path || latest_align != align) return;
 
   if (align) {
     align_started_ms = now;
@@ -591,13 +617,14 @@ void Avoid_Process(uint32_t now)
     return;
   }
   if (state == ALIGNING) {
-    uint16_t space;
-    Clearance straight = PathClear(STRAIGHT, (PathRanges){scan->distance_mm, scan->sampled}, &space);
-    if (straight != CLEAR) {
-      if (straight == OBSTACLE && AllowsRadarOnly()) {
+    if (!decision.has_frame || decision.frame_id != scan->frame_id)
+      EvaluatePaths(&decision, scan, (PathRanges){scan->distance_mm, scan->sampled});
+    AvoidClearance straight = decision.paths[AVOID_STRAIGHT].clearance;
+    if (straight != AVOID_CLEAR) {
+      if (straight == AVOID_OBSTACLE && AllowsRadarOnly()) {
         UseRadarOnly();
       } else {
-        Halt(straight == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
+        Halt(straight == AVOID_UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
         return;
       }
     } else if (ImuPose_GetStatus(now).forward_known) {
@@ -623,23 +650,31 @@ void Avoid_Process(uint32_t now)
   if (state == DRIVING && frame_id == scan->frame_id) return;
   frame_id = scan->frame_id;
   scan_period_ms = scan->period_ms;
-  Path path;
-  Clearance result = ChoosePath((PathRanges){scan->distance_mm, scan->sampled}, &path);
-  if (result != CLEAR) {
-    Halt(result == UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
+  AvoidPath path;
+  PathRanges ranges = {scan->distance_mm, scan->sampled};
+  if (!decision.has_frame || decision.frame_id != scan->frame_id || decision.combined)
+    EvaluatePaths(&decision, scan, ranges);
+  AvoidClearance result = ChoosePath(ranges, &decision, &path);
+  if (result != AVOID_CLEAR) {
+    Halt(result == AVOID_UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
     return;
   }
   ApplyPath(path, now);
 }
 
+AvoidDecision Avoid_GetDecision(void)
+{
+  static const char *const actions[AVOID_PATH_COUNT] = {"straight", "left", "right"};
+  AvoidDecision report = decision;
+  report.state = state_names[state];
+  report.action = state == DRIVING ? actions[previous_path] : (state == ALIGNING ? "align" : "stop");
+  return report;
+}
+
 AvoidStatus Avoid_GetStatus(void)
 {
-  static const char *const names[] = {
-    "idle", "calibrating", "wait_radar", "wait_clear", "aligning", "driving", "blocked", "scan_unknown", "radar_lost", "imu_lost",
-    "align_failed", "arrived", "no_progress", "goal_missed"
-  };
   return (AvoidStatus){
-    .state = names[state], .mode = radar_only ? "radar" : (needs_alignment ? "auto" : "imu"),
+    .state = state_names[state], .mode = radar_only ? "radar" : (needs_alignment ? "auto" : "imu"),
     .heading_deg = (int32_t)roundf(heading / RAD_PER_DEG),
     .target_deg = (int32_t)roundf(target_heading / RAD_PER_DEG),
     .distance_mm = (uint32_t)fminf(distance * 1000.0f, 4000000000.0f),

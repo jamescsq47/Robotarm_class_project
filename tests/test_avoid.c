@@ -92,7 +92,7 @@ static void CheckAutoAlignment(void)
   for (unsigned i = 0; i < 3U; ++i) StepWithScan();
   AvoidStatus status = Avoid_GetStatus();
   assert(strcmp(status.state, "driving") == 0 && strcmp(status.mode, "imu") == 0);
-  assert(status.x_mm > 0 && status.y_mm == 0 && left == 25 && right == 25);
+  assert(status.x_mm > 0 && status.y_mm == 0 && left == 35 && right == 35);
 
   Prepare(rotated);
   Avoid_Goto(2000, 0, now);
@@ -104,10 +104,10 @@ static void CheckAutoAlignment(void)
   for (unsigned i = 0; i < 46U; ++i) StepWithScan();
   status = Avoid_GetStatus();
   assert(strcmp(status.state, "driving") == 0 && strcmp(status.mode, "radar") == 0);
-  assert(left == 25 && right == 25);
+  assert(left == 35 && right == 35);
   imu_online = false;
   StepWithScan();
-  assert(left == 25 && right == 25);
+  assert(left == 35 && right == 35);
   scan_online = false;
   Avoid_Process(now);
   assert(strcmp(Avoid_GetStatus().state, "radar_lost") == 0 && left == 0 && right == 0);
@@ -148,11 +148,11 @@ static void CheckForwardSector(void)
 
   imu.accel_x = 800;
   for (unsigned i = 0; i < 3U; ++i) StepWithScan();
-  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 35 && right == 35);
 
   scan.distance_mm[0] = 810U;
   StepWithScan();
-  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 35 && right == 35);
 
   scan.distance_mm[0] = 145U;
   StepWithScan();
@@ -164,16 +164,23 @@ static void CheckNearObstacleTurns(void)
   Start(0, 0);
   scan.distance_mm[0] = 320U;
   StepWithScan();
-  assert(left == 25 && right == 25);
+  assert(left == 35 && right == 35);
 
   scan.distance_mm[8] = 300U;
   StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "driving") == 0);
   assert((left == 0 && right == 60) || (left == 60 && right == 0));
+  AvoidDecision report = Avoid_GetDecision();
+  assert(report.has_frame && !report.combined && report.frame_id == scan.frame_id);
+  assert(strcmp(report.action, left == 0 ? "left" : "right") == 0);
+  AvoidPathReport straight = report.paths[AVOID_STRAIGHT];
+  assert(straight.clearance == AVOID_OBSTACLE && straight.evidence == AVOID_ECHO);
+  assert(straight.bearing_deg == 8 && straight.range_mm == 300U && straight.limit_mm >= 300U);
+  assert(report.paths[left == 0 ? AVOID_LEFT : AVOID_RIGHT].clearance == AVOID_CLEAR);
 
   scan.distance_mm[8] = 1000U;
   StepWithScan();
-  assert(left == 25 && right == 25);
+  assert(left == 35 && right == 35);
 }
 
 static void CheckMissingStart(void)
@@ -210,6 +217,10 @@ static void CheckMissingStart(void)
   Avoid_Start(0, now);
   for (unsigned i = 0; i < 60U; ++i) StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "scan_unknown") == 0 && left == 0 && right == 0);
+  AvoidDecision report = Avoid_GetDecision();
+  assert(report.has_frame && strcmp(report.action, "stop") == 0);
+  assert(report.paths[AVOID_STRAIGHT].clearance == AVOID_UNKNOWN);
+  assert(report.paths[AVOID_STRAIGHT].evidence == AVOID_GAP);
 }
 
 static void CheckScannedWithoutReturns(void)
@@ -226,7 +237,12 @@ static void CheckScannedWithoutReturns(void)
   assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
   imu.accel_x = 800;
   for (unsigned i = 0; i < 3U; ++i) StepWithScan();
-  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 25 && right == 25);
+  assert(strcmp(Avoid_GetStatus().state, "driving") == 0 && left == 35 && right == 35);
+
+  AvoidDecision report = Avoid_GetDecision();
+  AvoidPathReport straight = report.paths[AVOID_STRAIGHT];
+  assert(straight.clearance == AVOID_CLEAR && straight.evidence == AVOID_NO_RETURN);
+  assert(straight.range_mm == 1500U && straight.limit_mm < 1500U);
 
   scan.distance_mm[0] = 145U;
   StepWithScan();
@@ -302,9 +318,9 @@ static void CheckBoxBypass(bool fixed_goal)
       PublishScan();
     }
     Avoid_Process(now);
-    if (Avoid_IsActive()) assert((left == 25 && right == 25) || (left == 0 && right == 60) || (left == 60 && right == 0));
+    if (Avoid_IsActive()) assert((left == 35 && right == 35) || (left == 0 && right == 60) || (left == 60 && right == 0));
     if (left != right) turned = true;
-    if (turned && left == 25 && right == 25 && x > 2.25f) resumed = true;
+    if (turned && left == 35 && right == 35 && x > 2.25f) resumed = true;
   }
   if (!turned || !resumed)
     fprintf(stderr, "box bypass: state=%s sim=(%.3f,%.3f) yaw=%.3f turned=%d resumed=%d\n",
@@ -328,7 +344,7 @@ static void CheckStopBeforeWall(void)
   Start(0, 2000);
   float x = 0.0f, speed = 0.0f;
   for (unsigned i = 0; i < 300U && Avoid_IsActive(); ++i) {
-    assert(left == 25 && right == 25);
+    assert(left == 35 && right == 35);
     float next_speed = fminf(.15f, speed + .03f);
     imu.accel_x = (int16_t)(120L + lroundf((next_speed - speed) / .05f * 16384.0f / 9.80665f));
     x += (speed + next_speed) * .025f;
@@ -392,7 +408,7 @@ int main(void)
   Avoid_Stop();
 
   Start(0, 0);
-  assert(left == 25 && right == 25);
+  assert(left == 35 && right == 35);
   scan.distance_mm[180] = 1U; /* rear blind region */
   imu.accel_x += 1638;
   imu.gyro_z += 1310;
