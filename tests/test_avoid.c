@@ -264,15 +264,15 @@ static void CheckBlockedDetour(void)
     StepWithScan();
     assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);
 
-    /* At +/-60 degrees a 240 mm echo excludes only the turn toward it. */
+    /* At +/-60 degrees a 160 mm echo excludes only the turn toward it. */
     scan.distance_mm[0] = 300U;
     unsigned side = sign > 0 ? 60 : 300, other = 360 - side;
-    scan.distance_mm[side] = scan.distance_mm[other] = 240U;
+    scan.distance_mm[side] = scan.distance_mm[other] = 160U;
     for (int n = 0; n < 4; ++n) StepWithScan();
     assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);
     scan.distance_mm[side] = 2500U;
     StepWithScan();
-    scan.distance_mm[side] = 240U;
+    scan.distance_mm[side] = 160U;
     scan.distance_mm[other] = 2500U;
     StepWithScan(); /* switching sides restarts confirmation */
     Avoid_Process(now);
@@ -388,6 +388,10 @@ static void CheckHeldDirection(void)
   SetPanel(-35, 14, 260);
   scan.distance_mm[330] = 241;
   StepWithScan();
+  assert(Avoid_GetDecision().paths[AVOID_RIGHT].clearance == AVOID_CLEAR);
+  assert(left == 100 && !right);
+  scan.distance_mm[0] = 145;
+  StepWithScan();
   assert(Avoid_GetDecision().paths[AVOID_RIGHT].clearance == AVOID_OBSTACLE);
   assert(!left && !right && !applied[0] && !strcmp(Avoid_GetStatus().state, "blocked"));
 }
@@ -395,21 +399,25 @@ static void CheckHeldDirection(void)
 static void CheckStartupDirection(void)
 {
   for (int sign = -1; sign <= 1; sign += 2) {
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
       Start(0, 2000);
       assert(left == 35 && right == 35);
       Avoid_Stop();
       Avoid_Goto(2000, 0, now);
       if (scenario == 1) scan.distance_mm[(360 + sign * 47) % 360] = 300;
       if (scenario == 2) {
+        for (int a = 6; a <= 36; ++a) scan.distance_mm[(360 + sign * a) % 360] = 950;
+      }
+      if (scenario == 3) scan.distance_mm[(360 + sign * 8) % 360] = 300;
+      if (scenario == 4) {
         for (int a = 13; a <= 43; ++a) scan.distance_mm[(360 + sign * a) % 360] = 950;
       }
       for (unsigned i = 0; i < 21; ++i) StepWithScan();
-      if (scenario == 1) StepWithScan();
-      if (scenario == 0) assert(left == 35 && right == 35);
+      if (scenario == 1 || scenario == 3) StepWithScan();
+      if (scenario == 0 || scenario == 1 || scenario == 4) assert(left == 35 && right == 35);
       else {
         assert(left == (sign < 0 ? 100 : 0) && right == (sign < 0 ? 0 : 100));
-        assert(!strcmp(Avoid_GetDecision().reason, scenario == 1 ? "blocked" : "span"));
+        assert(!strcmp(Avoid_GetDecision().reason, scenario == 3 ? "blocked" : "span"));
       }
     }
   }
@@ -487,12 +495,12 @@ static void CheckTurnEdges(void)
 
     for (unsigned a = 0; a < RP_BINS; ++a) scan.distance_mm[a] = 2500U;
     /* Only a narrow fragment is left on the outside of the turn. */
-    for (int a = 30; a <= 34; ++a) scan.distance_mm[(360 + sign * a) % 360] = 450U;
+    for (int a = 10; a <= 14; ++a) scan.distance_mm[(360 + sign * a) % 360] = 685U;
     StepWithScan();
     d = Avoid_GetDecision();
     assert(d.paths[AVOID_STRAIGHT].clearance == AVOID_CLEAR && d.edge_near);
     assert(left == (sign > 0 ? 0 : 100) && right == (sign > 0 ? 100 : 0));
-    for (int a = 30; a <= 34; ++a) scan.distance_mm[(360 + sign * a) % 360] = 700U;
+    for (int a = 10; a <= 14; ++a) scan.distance_mm[(360 + sign * a) % 360] = 697U;
     StepWithScan();
     assert(!Avoid_GetDecision().edge_near && left == 35 && right == 35);
 
@@ -503,10 +511,16 @@ static void CheckTurnEdges(void)
     StepWithScan();
     assert(left == (sign > 0 ? 0 : 100) && right == (sign > 0 ? 100 : 0));
     scan.distance_mm[(360 + sign * 8) % 360] = 2500U;
-    scan.distance_mm[(360 + sign * 30) % 360] = 450U;
-    scan.distance_mm[(360 + sign * 31) % 360] = 450U;
+    scan.distance_mm[(360 + sign * 30) % 360] = 238U;
+    scan.distance_mm[(360 + sign * 31) % 360] = 238U;
     StepWithScan();
     assert(Avoid_GetDecision().edge_near && left != right);
+    /* At 30 degrees, 238 and 244 mm project to 119 and 122 mm. */
+    assert(Avoid_GetDecision().paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE);
+    scan.distance_mm[(360 + sign * 30) % 360] = 244U;
+    scan.distance_mm[(360 + sign * 31) % 360] = 244U;
+    StepWithScan();
+    assert(!Avoid_GetDecision().edge_near && left == 35 && right == 35);
     scan.distance_mm[0] = 140U;
     StepWithScan();
     assert(!strcmp(Avoid_GetStatus().state, "blocked") && !left && !right);

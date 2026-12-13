@@ -9,8 +9,10 @@
 #define HALF_LENGTH_MM 125.0f
 #define HALF_WIDTH_MM 100.0f
 #define LIDAR_FORWARD_MM (HALF_LENGTH_MM - 50.0f)
-#define SAFETY_MM 100.0f
-/* Covers discrete poses and the 1-degree radar binning in the local corridor. */
+#define LONGITUDINAL_SAFETY_MM 100.0f
+#define LATERAL_SAFETY_MM 20.0f
+#define LATERAL_LIMIT_MM (HALF_WIDTH_MM + LATERAL_SAFETY_MM)
+/* Longitudinal allowances for the sampled poses. */
 #define GEOMETRY_MARGIN_MM 20.0f
 #define TURN_GEOMETRY_MARGIN_MM 5.0f
 #define STRAIGHT_LOOKAHEAD_MM 135U
@@ -39,7 +41,6 @@
 #define SECTOR_FIRST (SCAN_CENTER - 60U)
 #define SECTOR_LAST (SCAN_CENTER + 60U)
 #define TURN_SPAN_DEG 25U
-#define EXIT_LATERAL_MM (HALF_WIDTH_MM + SAFETY_MM + 60.0f)
 #define PASS_DISTANCE_M 0.35f
 #define PASS_CONFIRM_MS 300U
 #define RADAR_PASS_MS 1800U
@@ -110,10 +111,9 @@ static uint32_t progress_ms;
 
 static uint16_t RayLimit(float px, float py, float dx, float dy, float clearance)
 {
-  /* Clip the expanded corners along their diagonals. This still encloses
-   * the rounded clearance around the body without requiring square corners. */
-  const float diagonal = HALF_LENGTH_MM + HALF_WIDTH_MM + clearance * 1.41421356f;
-  const float half[] = {HALF_LENGTH_MM + clearance, HALF_WIDTH_MM + clearance, diagonal, diagonal};
+  /* Keep forward braking clearance independent of the lateral corridor. */
+  const float diagonal = HALF_LENGTH_MM + HALF_WIDTH_MM + hypotf(clearance, LATERAL_SAFETY_MM);
+  const float half[] = {HALF_LENGTH_MM + clearance, LATERAL_LIMIT_MM, diagonal, diagonal};
   const float origin[] = {px, py, px + py, px - py}, ray[] = {dx, dy, dx + dy, dx - dy};
   float enter = 0.0f, exit = 2000.0f;
   for (unsigned i = 0; i < 4U; ++i) {
@@ -142,8 +142,8 @@ static void IncludeFootprint(uint16_t *envelope, float x, float y, float pose_he
 
 void Avoid_Init(void)
 {
-  const float straight_clearance = SAFETY_MM + GEOMETRY_MARGIN_MM;
-  const float turn_clearance = SAFETY_MM + TURN_GEOMETRY_MARGIN_MM;
+  const float straight_clearance = LONGITUDINAL_SAFETY_MM + GEOMETRY_MARGIN_MM;
+  const float turn_clearance = LONGITUDINAL_SAFETY_MM + TURN_GEOMETRY_MARGIN_MM;
   for (unsigned i = 0; i < RP_BINS; ++i) {
     /* RPLIDAR C1 bearings increase clockwise. Chassis +y points left. */
     float angle = ((float)SCAN_CENTER - (float)i) * RAD_PER_DEG;
@@ -293,7 +293,7 @@ static void MeasureObstacle(AvoidDecision *report)
        * angle needed to clear the chassis grows as the range shrinks. */
       bool inside = (bypass_path == AVOID_RIGHT && i <= SCAN_CENTER) ||
                     (bypass_path == AVOID_LEFT && i >= SCAN_CENTER);
-      if (inside && !passing && r * fabsf(ray_sin[i]) < EXIT_LATERAL_MM)
+      if (inside && !passing && r * fabsf(ray_sin[i]) < LATERAL_LIMIT_MM)
         report->edge_near = true;
     }
     if (first && (!r || i - last > MAX_GAP_DEG + 1U || r > previous + CLUSTER_STEP_MM || previous > r + CLUSTER_STEP_MM)) {
@@ -303,9 +303,9 @@ static void MeasureObstacle(AvoidDecision *report)
       unsigned after = last + 1U == i ? r : 0U;
       bool background = (before && before + CLUSTER_STEP_MM < nearest) ||
                         (after && after + CLUSTER_STEP_MM < nearest);
-      bool beyond = has_goal && nearest > remaining * 1000.0f + HALF_LENGTH_MM - LIDAR_FORWARD_MM + SAFETY_MM;
+      bool beyond = has_goal && nearest > remaining * 1000.0f + HALF_LENGTH_MM - LIDAR_FORWARD_MM + LONGITUDINAL_SAFETY_MM;
       float offset = first > SCAN_CENTER ? -ray_sin[first] : (last < SCAN_CENTER ? ray_sin[last] : 0.0f);
-      bool in_path = offset * nearest < HALF_WIDTH_MM + SAFETY_MM + GEOMETRY_MARGIN_MM;
+      bool in_path = offset * nearest < LATERAL_LIMIT_MM;
       bool alongside = (bypass_path == AVOID_LEFT && last > SCAN_CENTER) ||
                        (bypass_path == AVOID_RIGHT && first < SCAN_CENTER);
       /* A narrow pole must not hide a wider obstacle in a different cluster. */
