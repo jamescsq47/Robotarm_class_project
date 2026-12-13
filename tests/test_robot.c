@@ -358,18 +358,18 @@ static void TestTurnRamp(void)
   MX1919_SetDuty(35, 35);
   for (unsigned n = 0; n < 35; ++n) Step(10U);
   assert(MX1919_GetApplied(0) == 35 && MX1919_GetApplied(1) == 35);
-  MX1919_SetDuty(0, 100);
-  for (unsigned n = 0; n < 64; ++n) Step(10U);
-  assert(MX1919_GetApplied(0) == 0 && MX1919_GetApplied(1) == 99);
+  MX1919_SetDuty(0, 80);
+  for (unsigned n = 0; n < 44; ++n) Step(10U);
+  assert(MX1919_GetApplied(0) == 0 && MX1919_GetApplied(1) == 79);
   Step(10U);
-  assert(MX1919_GetApplied(1) == 100);
+  assert(MX1919_GetApplied(1) == 80);
   MX1919_SetDuty(35, 35);
   Step(10U);
-  assert(MX1919_GetApplied(0) == 1 && MX1919_GetApplied(1) == 99);
-  for (unsigned n = 0; n < 64; ++n) Step(10U);
-  MX1919_SetDuty(100, 0);
-  for (unsigned n = 0; n < 65; ++n) Step(10U);
-  assert(MX1919_GetApplied(0) == 100 && MX1919_GetApplied(1) == 0);
+  assert(MX1919_GetApplied(0) == 1 && MX1919_GetApplied(1) == 79);
+  for (unsigned n = 0; n < 44; ++n) Step(10U);
+  MX1919_SetDuty(80, 0);
+  for (unsigned n = 0; n < 45; ++n) Step(10U);
+  assert(MX1919_GetApplied(0) == 80 && MX1919_GetApplied(1) == 0);
   MX1919_Stop();
 }
 
