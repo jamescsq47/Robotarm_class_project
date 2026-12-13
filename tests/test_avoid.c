@@ -170,21 +170,21 @@ static void CheckAngularBypass(void)
     Start(0, 3000);
     /* Both lateral blind spots, including the first bin outside the sector. */
     for (unsigned a = 61; a < 300; ++a) scan.distance_mm[a] = 45U;
-    for (int a = -10; a <= 19; ++a) scan.distance_mm[(360 + sign * a) % 360] = 800U;
+    for (int a = -10; a <= 14; ++a) scan.distance_mm[(360 + sign * a) % 360] = 800U;
     StepWithScan();
-    assert(Avoid_GetDecision().span_deg == 29U && left == 35 && right == 35);
-    scan.distance_mm[(360 + sign * 20) % 360] = 800U;
+    assert(Avoid_GetDecision().span_deg == 24U && left == 35 && right == 35);
+    scan.distance_mm[(360 + sign * 15) % 360] = 800U;
     StepWithScan();
     AvoidDecision d = Avoid_GetDecision();
-    assert(d.span_deg == 30U && d.center_deg == sign * 5);
+    assert(d.span_deg == 25U && d.center_deg == (sign > 0 ? 2 : -3));
     assert(d.paths[AVOID_STRAIGHT].clearance == AVOID_CLEAR);
     assert(left == (sign > 0 ? 0 : 100) && right == (sign > 0 ? 100 : 0));
-    /* A clipped contour can shrink below 30 while still in the corridor. */
-    scan.distance_mm[(360 + sign * 20) % 360] = 2500U;
+    /* A clipped contour can shrink below 25 while still in the corridor. */
+    scan.distance_mm[(360 + sign * 15) % 360] = 2500U;
     StepWithScan();
-    assert(Avoid_GetDecision().span_deg == 29U);
+    assert(Avoid_GetDecision().span_deg == 24U);
     assert(left == (sign > 0 ? 0 : 100) && right == (sign > 0 ? 100 : 0));
-    for (int a = -10; a <= 20; ++a) scan.distance_mm[(360 + sign * a) % 360] = 2500U;
+    for (int a = -10; a <= 15; ++a) scan.distance_mm[(360 + sign * a) % 360] = 2500U;
     StepWithScan();
     d = Avoid_GetDecision();
     assert(d.rejoin_path != AVOID_PATH_COUNT && d.rejoin.clearance == AVOID_CLEAR);
