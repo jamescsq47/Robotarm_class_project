@@ -14,7 +14,8 @@ static RpScan scan;
 static MPU6050_RawData imu;
 static uint32_t imu_time, now;
 static bool scan_online, imu_online, lidar_requested;
-static int16_t left, right;
+static int16_t left, right, applied[2];
+int16_t MX1919_GetApplied(uint8_t side) { return applied[side]; }
 
 const RpScan *Lidar_FreshScan(uint32_t time)
 {
@@ -24,7 +25,7 @@ const RpScan *Lidar_FreshScan(uint32_t time)
 
 void Lidar_Request(bool start) { lidar_requested = start; }
 void MX1919_SetDuty(int16_t l, int16_t r) { left = l; right = r; }
-void MX1919_Stop(void) { left = right = 0; }
+void MX1919_Stop(void) { left = right = applied[0] = applied[1] = 0; }
 
 bool MPU6050_GetSample(uint32_t time, MPU6050_RawData *data, uint32_t *age)
 {
@@ -88,6 +89,7 @@ static void CheckAutoAlignment(void)
     if (i < 20U) assert(left == 0 && right == 0);
   }
   assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
+  applied[0] = applied[1] = 10;
   imu.accel_y = -700;
   for (unsigned i = 0; i < 3U; ++i) StepWithScan();
   AvoidStatus status = Avoid_GetStatus();
@@ -397,23 +399,79 @@ static void CheckNearObstacleTurns(void)
   assert(left == 35 && right == 35);
 }
 
+static void CheckGapLimit(void)
+{
+  for (unsigned sampled = 0; sampled <= 1; ++sampled) {
+    for (int count = 4; count <= 5; ++count) {
+      Start(0, 2000);
+      for (int a = -20; a <= 20; ++a) scan.distance_mm[(360 + a) % 360] = 600U;
+      for (int a = -2; a < count - 2; ++a) {
+        scan.distance_mm[(360 + a) % 360] = 0;
+        scan.sampled[(360 + a) % 360] = sampled;
+      }
+      StepWithScan();
+      AvoidDecision d = Avoid_GetDecision();
+      if (count == 4) {
+        assert(d.span_deg == 40 && left != right && !strcmp(d.reason, "span"));
+      } else {
+        assert(d.span_deg < 30);
+        if (!sampled) assert(!strcmp(d.state, "scan_unknown") && !left && !right);
+      }
+    }
+  }
+  Start(0, 2000);
+  for (int a = -20; a <= 20; ++a) scan.distance_mm[(360 + a) % 360] = 600U;
+  scan.distance_mm[0] = 1500U; /* a real distant return is not a dropout */
+  StepWithScan();
+  assert(Avoid_GetDecision().span_deg < 30 && left == 35 && right == 35);
+}
+
+static void CheckStraightOdometer(void)
+{
+  Start(0, 2000);
+  unsigned ticks = 0;
+  while (Avoid_IsActive() && ticks < 160U) {
+    assert(left == 35 && right == 35);
+    ++ticks;
+    applied[0] = applied[1] = ticks < 7 ? ticks * 5 : 35;
+    StepWithScan(); /* no acceleration pulse */
+  }
+  AvoidStatus result = Avoid_GetStatus();
+  assert(!strcmp(result.state, "arrived") && !left && !right);
+  assert(ticks >= 128 && ticks <= 130 && result.x_mm >= 1880 && result.x_mm < 1900);
+}
+
+static void CheckAlignmentSteering(void)
+{
+  Prepare((MPU6050_RawData){.accel_z = 16384});
+  Avoid_Goto(2000, 0, now);
+  for (unsigned i = 0; i < 21; ++i) StepWithScan();
+  imu.gyro_z = 9 * 131;
+  for (unsigned i = 0; i < 16; ++i) StepWithScan();
+  imu.accel_x = 1000;
+  for (unsigned i = 0; i < 3; ++i) StepWithScan();
+  assert(Avoid_GetStatus().heading_deg == 8 && left == 35 && right == 35);
+  for (unsigned i = 0; i < 8; ++i) StepWithScan();
+  assert(!strcmp(Avoid_GetDecision().reason, "goal") && left == 70 && right == 0);
+}
+
 static void CheckMissingStart(void)
 {
   Prepare((MPU6050_RawData){.accel_z = 16384});
-  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 0U;
+  for (unsigned angle = 20U; angle <= 24U; ++angle) scan.distance_mm[angle] = 0U;
   Avoid_Start(0, now);
   for (unsigned i = 0; i < 20U; ++i) StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "wait_clear") == 0);
 
-  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 2500U;
+  for (unsigned angle = 20U; angle <= 24U; ++angle) scan.distance_mm[angle] = 2500U;
   StepWithScan();
   Avoid_Process(now); /* a duplicate scan cannot confirm startup */
   assert(left == 0 && right == 0);
 
-  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 0U;
+  for (unsigned angle = 20U; angle <= 24U; ++angle) scan.distance_mm[angle] = 0U;
   StepWithScan();
   assert(left == 0 && right == 0); /* newest scan still has a gap */
-  for (unsigned angle = 20U; angle <= 23U; ++angle) scan.distance_mm[angle] = 2500U;
+  for (unsigned angle = 20U; angle <= 24U; ++angle) scan.distance_mm[angle] = 2500U;
   StepWithScan();
   assert(strcmp(Avoid_GetStatus().state, "aligning") == 0 && left == 60 && right == 60);
   assert(Avoid_GetStatus().scan_period_ms == 100U);
@@ -498,8 +556,10 @@ static void CheckBoxBypass(bool fixed_goal)
       else if (actual_left != left) actual_left += actual_left < left ? 1 : -1;
       if (right == 0) actual_right = 0;
       else if (actual_right != right) actual_right += actual_right < right ? 1 : -1;
-      v = .006f * (actual_left + actual_right) * .5f;
-      float w = .006f * ((float)actual_right - actual_left) / .20f;
+      applied[0] = actual_left;
+      applied[1] = actual_right;
+      v = (.30f / 35) * (actual_left + actual_right) * .5f;
+      float w = (.30f / 35) * ((float)actual_right - actual_left) / .20f;
       x += .01f * v * cosf(yaw + .005f * w);
       y += .01f * v * sinf(yaw + .005f * w);
       yaw += .01f * w;
@@ -567,7 +627,8 @@ static void CheckStopBeforeWall(void)
   float x = 0.0f, speed = 0.0f;
   for (unsigned i = 0; i < 300U && Avoid_IsActive(); ++i) {
     assert(left == 35 && right == 35);
-    float next_speed = fminf(.15f, speed + .03f);
+    applied[0] = applied[1] = i < 7U ? (i+1U)*5U : 35U;
+    float next_speed = applied[0] * (.30f / 35);
     imu.accel_x = (int16_t)(120L + lroundf((next_speed - speed) / .05f * 16384.0f / 9.80665f));
     x += (speed + next_speed) * .025f;
     speed = next_speed;
@@ -590,6 +651,7 @@ static void CheckMovingAwayStops(void)
   Start(0, 2000);
   for (unsigned i = 0; i < 100U; ++i) {
     /* Mock a chassis that turns away and keeps moving despite commands. */
+    applied[0] = applied[1] = i >= 21U ? 35 : 0;
     imu.gyro_z = i < 20U ? 131 + 180 * 131 : 131;
     imu.accel_x = i >= 21U && i < 26U ? 120 + 1002 : 120;
     now += 50U;
@@ -632,6 +694,7 @@ int main(void)
   Start(0, 0);
   assert(left == 35 && right == 35);
   scan.distance_mm[180] = 1U; /* rear blind region */
+  applied[0] = applied[1] = 35;
   imu.accel_x += 1638;
   imu.gyro_z += 1310;
   for (unsigned i = 0; i < 20U; ++i) {
@@ -641,7 +704,7 @@ int main(void)
     Avoid_Process(now);
   }
   AvoidStatus status = Avoid_GetStatus();
-  assert(status.heading_deg == 10 && status.distance_mm >= 440 && status.distance_mm <= 520);
+  assert(status.heading_deg == 10 && status.distance_mm >= 290 && status.distance_mm <= 301);
   for (unsigned i = 0; i < 6U; ++i) {
     now += 50U;
     imu_time = now;
@@ -693,6 +756,9 @@ int main(void)
   CheckFarReturns();
   CheckTurnEdges();
   CheckNearObstacleTurns();
+  CheckGapLimit();
+  CheckStraightOdometer();
+  CheckAlignmentSteering();
   CheckMissingStart();
   CheckScannedWithoutReturns();
   return 0;

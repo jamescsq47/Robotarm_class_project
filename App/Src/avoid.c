@@ -29,7 +29,8 @@
 #define BIAS_SAMPLES 20U
 #define ALIGN_TIMEOUT_MS 1200U
 #define ALIGN_DUTY 60
-#define ALIGN_BUFFER_SAMPLES 32U
+#define SPEED_AT_35_MPS 0.30f
+#define MAX_GAP_DEG 4U
 #define STRAIGHT_DUTY 35
 #define TURN_OUTER_DUTY 70
 #define SCAN_CENTER 180U
@@ -48,7 +49,7 @@
 #define PROGRESS_PERIOD_MS 5000U
 #define DETOUR_GRACE_MS 5000U
 #define MIN_PROGRESS_M 0.025f
-#define GOAL_STRAIGHT_DEG 7.0f
+#define GOAL_STRAIGHT_DEG 10.0f
 #define MAX_DETOUR_M 3.0f
 
 typedef enum {
@@ -86,15 +87,13 @@ static struct { uint16_t distance[RP_BINS]; uint32_t completed_ms; } start_histo
 static uint16_t combined_scan[RP_BINS];
 static bool has_sample;
 static unsigned bias_count;
-static float bias_x, bias_y, bias_z;
+static float bias_z;
 static float mean_accel[3], mean_gyro[3];
 static MPU6050_RawData stationary;
-static struct { MPU6050_RawData imu; uint32_t elapsed; } align_samples[ALIGN_BUFFER_SAMPLES];
-static unsigned align_count;
 static uint32_t align_started_ms;
 static bool needs_alignment, radar_only;
 static float heading, target_heading, speed, distance;
-static float previous_ax, previous_yaw_rate;
+static float previous_yaw_rate;
 static bool has_goal;
 static int16_t goal_x_mm, goal_y_mm;
 static float x_m, y_m, remaining, travel_limit, progress_remaining;
@@ -205,10 +204,10 @@ static AvoidPathReport CheckEnvelope(const uint16_t *envelope, PathRanges ranges
     if (measured == 0U) {
       /* A small gap can borrow the bounded clearance on either side. */
       unsigned left = i, right = i;
-      while (left > first && i - left < 3U && ReadRay(ranges, left) == 0U) --left;
-      while (right + 1U < end && right - i < 3U && ReadRay(ranges, right) == 0U) ++right;
+      while (left > first && i - left < MAX_GAP_DEG && ReadRay(ranges, left) == 0U) --left;
+      while (right + 1U < end && right - i < MAX_GAP_DEG && ReadRay(ranges, right) == 0U) ++right;
       uint16_t a = ReadRay(ranges, left), b = ReadRay(ranges, right);
-      measured = a < b ? a : b;
+      measured = right - left > MAX_GAP_DEG + 1U ? 0U : (a < b ? a : b);
       if (measured <= reach) {
         if (gap.evidence == AVOID_NO_EVIDENCE) {
           gap.bearing_deg = ray.bearing_deg;
@@ -236,8 +235,9 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
     unsigned r = i <= SECTOR_LAST ? scan->distance_mm[(i + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
     /* Clip before grouping, so a distant surface cannot trigger or widen
      * a turn. Keep raw ranges intact for collision checks and diagnostics. */
-    if (r > OBSTACLE_RANGE_MM) r = 0U;
-    if (!r && i <= SECTOR_LAST) continue;
+    bool far = r > OBSTACLE_RANGE_MM;
+    if (far) r = 0U;
+    if (!r && !far && i <= SECTOR_LAST) continue;
     /* Count actual one-degree echoes, not the full span between separate
      * objects. The center ray is shared, so it cannot favor either side. */
     if (r) {
@@ -250,7 +250,7 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
       if (inside && !passing && r * fabsf(ray_sin[i]) < EXIT_LATERAL_MM)
         report->edge_near = true;
     }
-    if (first && (!r || i - last > 2U || r > previous + CLUSTER_STEP_MM || previous > r + CLUSTER_STEP_MM)) {
+    if (first && (!r || i - last > MAX_GAP_DEG + 1U || r > previous + CLUSTER_STEP_MM || previous > r + CLUSTER_STEP_MM)) {
       /* A farther surface behind a closer edge is background. */
       unsigned before = first > SECTOR_FIRST
                         ? scan->distance_mm[(first - 1U + RP_BINS - SCAN_CENTER) % RP_BINS] : 0U;
@@ -276,6 +276,7 @@ static void MeasureObstacle(AvoidDecision *report, const RpScan *scan)
       first = 0U;
       nearest = UINT16_MAX;
     }
+    if (!r) continue; /* A real distant return separates two near surfaces. */
     if (!first) first = i;
     if (r < nearest) nearest = r;
     previous = r;
@@ -420,7 +421,7 @@ static void Halt(State next)
     /* Keep pose and destination, but discard motion and stale scan votes. */
     frame_id = decision.frame_id;
     history_count = history_next = clearance_count = 0U;
-    speed = previous_ax = previous_yaw_rate = 0.0f;
+    speed = previous_yaw_rate = 0.0f;
     settling = passing = detour_grace = false;
     previous_path = bypass_path = AVOID_STRAIGHT;
   }
@@ -437,11 +438,11 @@ static void Begin(uint32_t now)
   history_count = history_next = 0U;
   clearance_count = 0U;
   bias_count = 0U;
-  bias_x = bias_y = bias_z = 0.0f;
+  bias_z = 0.0f;
   needs_alignment = !ImuPose_GetStatus(now).forward_known;
   radar_only = false;
   heading = distance = speed = x_m = y_m = 0.0f;
-  previous_ax = previous_yaw_rate = 0.0f;
+  previous_yaw_rate = 0.0f;
   has_sample = false;
   settling = passing = false;
   previous_path = bypass_path = AVOID_STRAIGHT;
@@ -492,17 +493,18 @@ static void Integrate(const MPU6050_RawData *imu, float dt)
   heading = Wrap(heading + turn);
   previous_yaw_rate = yaw_rate;
 
-  /* Estimate forward speed from bias-corrected longitudinal acceleration.
-   * Project each increment along the integrated mid-sample heading. */
-  float ax = (imu->accel_x - bias_x) * (9.80665f / 16384.0f);
-  if (fabsf(ax) < 0.06f) ax = 0.0f;
-  float next_speed = fmaxf(0.0f, speed + (previous_ax + ax) * (0.5f * dt));
+  /* Open-loop estimate from applied PWM, including the motor ramp.
+   * A one-wheel pivot advances by half the track times the yaw change.
+   * Cap it by the drive estimate so a gyro spike cannot add travel. */
+  int left = MX1919_GetApplied(0U), right = MX1919_GetApplied(1U);
+  float next_speed = fmaxf(0.0f, (left + right) * (SPEED_AT_35_MPS / 70.0f));
+  if (left == 0 || right == 0)
+    next_speed = fminf(next_speed, fabsf(yaw_rate) * WHEEL_TRACK_MM * 0.0005f);
   float advance = (speed + next_speed) * (0.5f * dt);
   distance += advance;
   x_m += advance * cosf(mid);
   y_m += advance * sinf(mid);
   speed = next_speed;
-  previous_ax = ax;
 }
 
 static bool CheckGoal(uint32_t now)
@@ -529,8 +531,6 @@ static void SetBias(void)
 {
   MPU6050_RawData body = stationary;
   ImuPose_TransformSample(&body);
-  bias_x = body.accel_x;
-  bias_y = body.accel_y;
   bias_z = body.gyro_z;
 }
 
@@ -682,7 +682,6 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
 
   if (align) {
     align_started_ms = now;
-    align_count = 0U;
     ImuPose_CalibrateForwardAuto(now);
     MX1919_SetDuty(ALIGN_DUTY, ALIGN_DUTY);
     state = ALIGNING;
@@ -721,23 +720,15 @@ void Avoid_Process(uint32_t now)
     has_sample = true;
     if (state == CALIBRATING) {
       CollectBias(&imu, elapsed);
-    } else if (state == ALIGNING) {
-      if (elapsed > IMU_MAX_AGE_MS) {
-        Halt(IMU_LOST);
-        return;
-      }
-      if (align_count < ALIGN_BUFFER_SAMPLES) {
-        align_samples[align_count].imu = imu;
-        align_samples[align_count++].elapsed = elapsed;
-      }
-    } else if (state == DRIVING) {
+    } else if (state == ALIGNING || state == DRIVING) {
+      /* The vertical gyro axis is already known during forward alignment. */
       if (elapsed > IMU_MAX_AGE_MS) {
         Halt(IMU_LOST);
         return;
       }
       ImuPose_TransformSample(&imu);
       Integrate(&imu, elapsed * 0.001f);
-      if (has_goal && !CheckGoal(now)) return;
+      if (state == DRIVING && has_goal && !CheckGoal(now)) return;
     }
   }
   if (state == CALIBRATING) {
@@ -775,12 +766,6 @@ void Avoid_Process(uint32_t now)
     } else if (ImuPose_GetStatus(now).forward_known) {
       needs_alignment = false;
       SetBias();
-      /* Reproject the startup samples now that the longitudinal axis is known. */
-      for (unsigned i = 0; i < align_count; ++i) {
-        MPU6050_RawData sample = align_samples[i].imu;
-        ImuPose_TransformSample(&sample);
-        Integrate(&sample, align_samples[i].elapsed * 0.001f);
-      }
       if (has_goal) UpdateGoal();
     } else if (now - align_started_ms >= ALIGN_TIMEOUT_MS) {
       if (!AllowsRadarOnly()) {
