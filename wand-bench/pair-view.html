@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>魔杖 · 两点三维重建</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f5;color:#15343e;font:16px/1.55 "Microsoft YaHei",sans-serif}main{max-width:1130px;margin:auto;padding:24px}header,.tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{font-size:26px;margin:0}button,.file{font:inherit;font-size:14px;padding:5px 11px;background:white;border:1px solid #bacccd;border-radius:6px;cursor:pointer}.file input{max-width:180px}canvas{display:block;width:100%;height:clamp(350px,57vh,650px);background:#fcfdfb;border:1px solid #c9d6d6;border-radius:12px;margin:12px 0;touch-action:none;cursor:grab}p{margin:5px 0}#status{font-weight:bold;color:#175d57}#stats{font-variant-numeric:tabular-nums;white-space:pre-line}.hint,small{color:#4d6369;font-size:14px}.key{font-weight:bold}#key1{color:#215bb0}#key2{color:#ab4a20}
+</style>
+<main><header><h1>两次指向的三维重建</h1><span id="status" aria-live="polite">等待串口记录</span></header>
+<p class="hint">以第一落点 A 为原点，地面为 Z = 0。两次测量共用同一个出光口 P。</p>
+<canvas aria-label="可拖动旋转的三维测量图"></canvas>
+<div class="tools"><span><span class="key" id="key1">蓝线 P → A</span>　<span class="key" id="key2">橙线 P → B</span>　虚线为地面投影</span>
+<span><button id="side">侧视</button> <button id="top">俯视</button> <button id="home">初始视角</button></span></div>
+<p id="stats"></p><p class="hint">俯角从水平线向下量。水平方位角从磁北顺时针量：北 0°，东 90°，南 180°，西 270°。拖动旋转，滚轮缩放。</p>
+<small id="source"></small> <label class="file">回看日志 <input type="file" accept=".log,.txt"></label>
+</main><script>
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d'),el=id=>document.getElementById(id);
+const blue='#275db0',orange='#b75227',ink='#203d48',gray='#66838a';
+const add=(a,b)=>a.map((x,i)=>x+b[i]),scale=(a,s)=>a.map(x=>x*s),len=a=>Math.hypot(...a),ground=a=>[a[0],a[1],0],origin=[0,0,0];
+const deg=a=>a*180/Math.PI,fmt=x=>x.toFixed(3),angle=(v,w)=>Math.acos(Math.max(-1,Math.min(1,v.reduce((s,x,i)=>s+x*w[i],0)/(len(v)*len(w)))));
+let records=[null,null], yaw=-0.9,elev=0.53,zoom=1,live=location.protocol!=='file:',lastText=null;
+function readLog(text){
+  const shots=[null,null];let pending=null,stage='等待键 1 测 A',readback=false;
+  for(const row of text.split(/\r?\n/)){
+    const time=row.match(/^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)/)?.[1]||'';
+    const s=row.replace(/^\S+\s+(?=[A-Z])/,'').trim();
+    if(s.startsWith('SNAPSHOT_READBACK'))readback=true;
+    if(s==='SNAPSHOT_END')readback=false;
+    if(s==='POSE_INIT_OK'||s.startsWith('NEW_ROUND')){shots.fill(null);pending=null;stage='等待键 1 测 A'}
+    if(s.startsWith('FIRST_KEPT')){shots[1]=null;pending=null;stage='已保留 A，等待重测 B'}
+    const range=/^(CAR_M|TARGET_M)=([\d.]+)$/.exec(s);
+    if(range)pending={i:range[1]==='CAR_M'?0:1,r:Number(range[2])};
+    if(pending && s.startsWith('V_NW '))pending.xy=s.slice(5).trim().split(/\s+/).map(Number);
+    if(pending && pending.xy?.length===2 && s.startsWith('V_UP ')){
+      const v=[...pending.xy,Number(s.slice(5))];
+      if(v.every(Number.isFinite)&&len(v)>0){shots[pending.i]={r:pending.r,v,time,readback};stage=pending.i?'A、B 两点已重建':'A 已记录，等待键 2 测 B'}
+      pending=null;
+    }
+    if(s.startsWith('FAIL '))stage='设备提示 '+s.slice(5);
+  }
+  return {shots,stage};
+}
+function update(text,name){if(lastText===text)return;lastText=text;const parsed=readLog(text);records=parsed.shots;el('status').textContent=parsed.stage;
+  const stamps=records.flatMap((s,i)=>s?.time?[(i?'B':'A')+' '+(s.readback?'从板上读回 ':'测量 ')+s.time]:[]);
+  el('source').textContent=[name,...stamps].join('　');draw()}
+function draw(){
+  const W=canvas.clientWidth,H=canvas.clientHeight,dpr=devicePixelRatio||1;
+  if(canvas.width!==Math.round(W*dpr)||canvas.height!==Math.round(H*dpr)){canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr)}
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
+  const [a,b]=records,P=a?scale(a.v,-1):origin,B=a&&b?add(P,b.v):null,h=ground(P);
+  const pts=[origin,P,h,...(B?[B,ground(B)]:[])],size=Math.max(.15,...pts.map(len),...(a?[a.r]:[]),...(b?[b.r]:[]));
+  const center=[0,1,2].map(i=>(Math.min(...pts.map(p=>p[i]))+Math.max(...pts.map(p=>p[i])))/2);
+  const k=Math.min(W*.38,H*.57)*zoom/size;
+  function project(p){const [x,y,z]=p.map((v,i)=>v-center[i]);const depth=x*Math.cos(yaw)+y*Math.sin(yaw);
+    return [W*.5+k*(-x*Math.sin(yaw)+y*Math.cos(yaw)),H*.5-k*(z*Math.cos(elev)-depth*Math.sin(elev))]}
+  function line(p,q,color,width=1,dash=[]){ctx.beginPath();ctx.setLineDash(dash);ctx.lineWidth=width;ctx.strokeStyle=color;ctx.moveTo(...project(p));ctx.lineTo(...project(q));ctx.stroke();ctx.setLineDash([])}
+  function mark(p,name,color,dy=-11,dx=8){const [x,y]=project(p);ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,4,0,7);ctx.fill();ctx.font='bold 14px Microsoft YaHei, sans-serif';ctx.lineWidth=4;ctx.strokeStyle='#fcfdfb';ctx.strokeText(name,x+dx,y+dy);ctx.fillText(name,x+dx,y+dy)}
+  const step=10**Math.floor(Math.log10(size)),grid=(size/step<2?step/5:step/2),n=Math.ceil(size/grid)+1;
+  for(let i=-n;i<=n;i++){line([i*grid,-n*grid,0],[i*grid,n*grid,0],'#dce7e7');line([-n*grid,i*grid,0],[n*grid,i*grid,0],'#dce7e7')}
+  if(!a){ctx.textAlign='center';ctx.fillStyle=gray;ctx.font='16px Microsoft YaHei';ctx.fillText('收到 A 点后显示第一条光束',W/2,H/2);ctx.textAlign='left';el('stats').textContent='';return}
+  function arc(o,u,v,r,c){const ang=angle(u,v);if(!Number.isFinite(ang)||ang<.002||Math.abs(Math.sin(ang))<.002)return;
+    let prev;for(let i=0;i<=24;i++){const t=i/24,p=add(o,add(scale(u,r*Math.sin((1-t)*ang)/Math.sin(ang)/len(u)),scale(v,r*Math.sin(t*ang)/Math.sin(ang)/len(v))));if(prev)line(prev,p,c,1.5);prev=p}}
+  const northTip=add(h,[size*.35,0,0]),green='#21705f';
+  line(h,northTip,green,2);for(const sign of [-1,1])line(northTip,add(northTip,[-size*.045,sign*size*.02,0]),green,2);
+  mark(northTip,'磁北 0°',green);
+  function pitchArc(v,r,color){
+    const flat=ground(v),horizontal=len(flat)>.0001?scale(flat,1/len(flat)):[1,0,0];
+    line(P,add(P,scale(horizontal,r*1.35)),color,1,[3,4]);arc(P,horizontal,v,r,color);
+  }
+  line(P,h,gray,1.5,[5,5]);line(h,origin,blue,1.5,[5,5]);line(P,origin,blue,3);pitchArc(a.v,size*.13,blue);
+  if(B){line(h,ground(B),orange,1.5,[5,5]);line(B,ground(B),orange,1,[2,3]);line(P,B,orange,3);pitchArc(b.v,size*.20,orange);arc(h,ground(a.v),ground(b.v),size*.17,gray);mark(B,'B 第二落点',orange,18)}
+  mark(h,'H 出口投影',gray,18,-65);mark(origin,'A 第一落点',blue);mark(P,'P 魔杖出口',ink);
+  const xyz=p=>p.map(fmt).join(', ');
+  function shotAngles(shot,i){
+    const v=shot.v,horizontal=len(ground(v)),pitch=deg(Math.atan2(-v[2],horizontal));
+    const bearing=horizontal>.0001?(Math.round(deg(Math.atan2(-v[1],v[0]))*10+3600)%3600/10).toFixed(1)+'°':'无水平投影';
+    return '俯角 '+i+'　'+pitch.toFixed(1)+'°　　水平方位角 '+i+'　'+bearing+'　　距离 '+i+'　'+fmt(shot.r)+' m';
+  }
+  let report=shotAngles(a,1);
+  if(B){const ha=ground(a.v),hb=ground(b.v),da=len(ha)>.0001&&len(hb)>.0001?deg(angle(ha,hb)).toFixed(1)+'°':'无水平投影';
+    report+='\n'+shotAngles(b,2)+'\n两次指向的水平夹角 '+da+'　　AB 水平间距 '+fmt(len(ground(B)))+' m　　B 相对 A 高差 '+fmt(B[2])+' m'}
+  report+='\nP（北，西，上）= ('+xyz(P)+') m';if(B)report+='　　B（北，西，上）= ('+xyz(B)+') m';
+  el('stats').textContent=report;
+}
+let drag=null;canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY]};
+canvas.onpointermove=e=>{if(!drag)return;yaw-=(e.clientX-drag[0])*.009;elev=Math.max(-1.45,Math.min(Math.PI/2,elev+(e.clientY-drag[1])*.008));drag=[e.clientX,e.clientY];draw()};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.4,Math.min(3,zoom*Math.exp(-e.deltaY*.001)));draw()};
+el('home').onclick=()=>{yaw=-.9;elev=.53;zoom=1;draw()};el('top').onclick=()=>{yaw=Math.PI;elev=Math.PI/2;draw()};el('side').onclick=()=>{elev=0;draw()};
+document.querySelector('input').onchange=async e=>{const f=e.target.files[0];if(f){live=false;lastText=null;update(await f.text(),f.name)}};
+async function poll(){if(!live)return;try{const r=await fetch('/session',{cache:'no-store'});if(!r.ok)throw Error();const s=await r.json();if(live)update(s.text,s.name)}catch{if(live)el('status').textContent='记录服务未连接，可选择串口日志回看'}finally{if(live)setTimeout(poll,650)}}
+new ResizeObserver(draw).observe(canvas);draw();poll();
+</script></html>

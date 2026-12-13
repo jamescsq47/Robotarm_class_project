@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>魔杖方位台架</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.5 "Microsoft YaHei",sans-serif;color:#163a41;background:#f7f7f2;max-width:880px;margin:24px auto;padding:0 18px}h1{font-size:25px}button{padding:6px 12px;margin:2px;border:1px solid #77968b;background:white;border-radius:5px;color:#163a41;cursor:pointer}canvas{background:white;max-width:100%;border:1px solid #d3ddd7}output{display:block;margin:8px 0}pre{height:120px;overflow:auto;background:#eaf0ed;padding:9px}small{display:block;color:#47615d}
+</style>
+<h1>魔杖方位台架</h1>
+<button id="connect">连接串口</button><button id="reference">记下当前指向</button>
+<button data-command="a">模拟小车到区</button><button data-command="r">重新开始</button>
+<button data-command="1">试响一声</button><button data-command="3">试响三声</button>
+<output id="state">请选择 F103 的 USB 转 TTL 串口（115200）。</output>
+<canvas id="scene" width="780" height="410" aria-label="磁北、磁西、竖直坐标系中的魔杖三轴"></canvas>
+<output id="numbers">等待传感器数据</output>
+<small>长箭头是杖头 +X，另外两根短箭头随板子翻滚。图的原点固定。两次指向的夹角只比较杖头方向。</small>
+<pre id="events" aria-label="按键与记录日志"></pre>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('scene').getContext('2d');
+let port, reader, writer, rotation, reference, lastFrame = 0, connecting = false;
+function log(line) {
+  $('events').textContent = ($('events').textContent + line + '\n').split('\n').slice(-32).join('\n');
+  $('events').scrollTop = $('events').scrollHeight;
+}
+function project(n,w,u) { return [390 + 0.86*(n-w), 225 + 0.44*(n+w)-0.89*u]; }
+function arrow(v,len,color,label) {
+  const [x,y]=project(...v.map(a=>a*len)), [ox,oy]=project(0,0,0);
+  const angle=Math.atan2(y-oy,x-ox);
+  ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(ox,oy);ctx.lineTo(x,y);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(x,y);
+  for(const sign of [-1,1])ctx.lineTo(x-11*Math.cos(angle+sign*.45),y-11*Math.sin(angle+sign*.45));
+  ctx.closePath();ctx.fill();ctx.fillText(label,x+8,y-6);
+}
+function draw() {
+  ctx.clearRect(0,0,780,410);ctx.font='16px sans-serif';
+  arrow([1,0,0],215,'#718b8a','磁北');arrow([0,1,0],215,'#718b8a','磁西');arrow([0,0,1],200,'#718b8a','上');
+  if(!rotation)return;
+  const axis=i=>[rotation[i],rotation[i+3],rotation[i+6]];
+  arrow(axis(1),80,'#a66b22','+Y');arrow(axis(2),85,'#586fbd','+Z');arrow(axis(0),154,'#00806c','杖头');
+  const [n,w,u]=axis(0), az=Math.atan2(w,n)*180/Math.PI, elev=Math.asin(Math.max(-1,Math.min(1,u)))*180/Math.PI;
+  const delta=reference ? Math.acos(Math.max(-1,Math.min(1,axis(0).reduce((s,x,i)=>s+x*reference[i],0))))*180/Math.PI : null;
+  $('numbers').textContent='水平角（北向西为正） '+(Math.hypot(n,w)>.05 ? az.toFixed(1)+'°':'近竖直，无定义')+
+    '　仰角 '+elev.toFixed(1)+'°'+(delta===null?'':'　距记录方向 '+delta.toFixed(1)+'°');
+}
+function invalidate() { rotation=null; $('numbers').textContent='暂无有效方向'; draw(); }
+function receive(line) {
+  if(line.startsWith('FRAME ')) {
+    const values=line.split(/\s+/).slice(1,10).map(Number);
+    if(values.length!==9||!values.every(Number.isFinite)){invalidate();return;}
+    rotation=values; lastFrame=performance.now();draw();return;
+  }
+  if(line==='POSE_INVALID'){invalidate();return;}
+  if(line)log(line);
+}
+async function connect() {
+  if(connecting||port)return;
+  if(!navigator.serial){$('state').textContent='请在桌面 Edge / Chrome 从 localhost 打开。';return;}
+  connecting=true;
+  try {
+    port=await navigator.serial.requestPort();
+    await port.open({baudRate:115200});
+    writer=port.writable.getWriter();reader=port.readable.getReader();
+    reference=null;$('state').textContent='串口已连接。按实体按键可在下方看到事件。';
+    const decoder=new TextDecoder();let pending='';
+    while(true){
+      const {value,done}=await reader.read(); if(done)break;
+      const lines=(pending+decoder.decode(value,{stream:true})).split('\n');
+      pending=lines.pop(); for(const line of lines)receive(line.trim());
+    }
+  }catch(err){log(String(err));}
+  finally{
+    if(reader)reader.releaseLock();if(writer)writer.releaseLock();
+    if(port?.readable)try{await port.close();}catch(err){log(String(err));}
+    reader=writer=port=null;connecting=false;invalidate();
+    $('state').textContent='串口未连接。若提示占用，请关闭其他串口监视器。';
+  }
+}
+$('connect').onclick=connect;
+$('reference').onclick=()=>{if(rotation){reference=[rotation[0],rotation[3],rotation[6]];draw();}};
+document.querySelectorAll('[data-command]').forEach(b=>b.onclick=async()=>{
+  if(writer)try{await writer.write(new TextEncoder().encode(b.dataset.command));}catch(err){log(String(err));}
+});
+setInterval(()=>{if(rotation && performance.now()-lastFrame>1200)invalidate();},250);
+draw();
+</script></html>
