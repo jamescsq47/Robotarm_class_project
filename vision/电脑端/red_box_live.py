@@ -39,6 +39,7 @@ def main():
     options = argparse.ArgumentParser(add_help=False)
     options.add_argument('--rotation', type=int, choices=(0, 90, 180, 270))
     options.add_argument('--hfov', type=float)
+    options.add_argument('--host', default='pi@10.12.194.1')
     args, _ = options.parse_known_args()
     if args.rotation is not None and not pi_red:
         options.error('--rotation requires --pi-red')
@@ -55,7 +56,7 @@ def main():
     command = 'PYTHONPATH=$HOME/vision/owlvit/packages python3 -'
     if pi_red:
         mode = '树莓派红色定位'
-        command = ('cd ~/vision/usb-9660638/red-box-pi && '
+        command = ('cd ~/goto_pick_pi/vision/树莓派 && '
                    'PYTHONPATH=$PWD/deps:$HOME/vision/owlvit/packages python3 track_red_color.py --preview')
         if args.rotation is not None:
             command += f' --rotation {args.rotation}'
@@ -64,7 +65,9 @@ def main():
         if '--uart' in sys.argv:
             command += ' --uart /dev/serial0'
             mode += ' · 串口'
-    target = ['pi@10.12.194.1']
+    if args.host.startswith('-'):
+        options.error('Expected user@host')
+    target = [args.host]
     if '--wifi' in sys.argv:
         from ipaddress import IPv4Address
         host = IPv4Address(sys.argv[sys.argv.index('--wifi') + 1])
