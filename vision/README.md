@@ -1,5 +1,7 @@
 # 树莓派视觉模块
 
+**三板联动入口见 [MISSION.md](../MISSION.md)**。复制 [mission-pi.zip](mission-pi.zip)，解压后运行 `python track_red_box.py --mission --uart /dev/serial0`。不要与旧版转发程序同时运行。
+
 车载树莓派用 USB 摄像头定位竖放的红色 Raspberry Pi 4 包装盒，逐帧输出左右偏差和跟踪状态。2026-12-01 已在 Raspberry Pi 4B 上完成静止和手推试验。与 STM32 联调时，请拷贝 [U 盘部署包](red-box-pi.zip) 并阅读 [串口与自动抓取说明](../DEMO.md)。新增串口功能尚需两端实车联调。下方未加 `--uart` 的命令仅做视觉测试。
 
 ![红盒识别结果，绿色四边形标出盒面](results/red-box-detection.jpg)

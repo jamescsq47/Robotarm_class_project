@@ -1,5 +1,11 @@
 # 红盒视觉抓取联调
 
+**三板任务请读 [树莓派下载、安装与启动说明](misson.md)**。复制 [mission-pi.zip](vision/mission-pi.zip)，解压后运行 `python track_red_box.py --mission --uart /dev/serial0`。可选预览、串口调试和开机自启动见 [完整说明](MISSION.md)。
+
+## 旧版独立红盒演示（V1）
+
+以下说明仅适用于[独立演示分支](https://github.com/jamescsq47/Robotarm_class_project/tree/raspberry-pi-vision)。魔杖联动请使用上方的 P1/S1 程序。
+
 **已部署过红盒程序的同学**请先看 [本次更新与离线自检](DEMO.md#给树莓派同学)。这次仅需替换正在运行的 `vision_uart.py` 并重启进程。图像处理超过 180 ms 时仍保留原来的锁定状态、位置和延迟。
 
 树莓派端只需用 U 盘拷走 [vision/red-box-pi.zip](vision/red-box-pi.zip)。解压后按 [联调说明](DEMO.md) 执行，盒子识别、参考图、串口转发和 pySerial 离线安装包都在里面。摄像头画面留在视觉端，STM32 接收目标数据。

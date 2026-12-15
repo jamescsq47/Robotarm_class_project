@@ -20,8 +20,9 @@ LK = dict(winSize=(21, 21), maxLevel=3, criteria=(cv2.TERM_CRITERIA_COUNT | cv2.
 class LatestFrame:
     """Keep one compressed frame so reacquisition cannot build up a queue."""
 
-    def __init__(self, camera):
+    def __init__(self, camera, mission=False):
         self.camera = camera
+        self.mission = mission
         self.ready = threading.Condition()
         self.frame = None
         self.sequence = 0
@@ -34,7 +35,12 @@ class LatestFrame:
                 ok, frame = self.camera.read()
                 if not ok:
                     break
+                received = time.monotonic()
                 timestamp = self.camera.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                # Some V4L2 backends expose no monotonic hardware timestamp.
+                # Date those frames at dequeue, before any detector work.
+                if self.mission and not (0 < timestamp <= received):
+                    timestamp = received
                 with self.ready:
                     self.sequence += 1
                     self.frame = (self.sequence, timestamp, frame)
@@ -209,10 +215,22 @@ def main():
     parser.add_argument("--frames", type=int, default=0, help="Stop after this many processed frames")
     parser.add_argument("--jpeg", type=Path, help="Save the final processed frame with its own result")
     parser.add_argument("--uart", help="Send observations to STM32, e.g. /dev/serial0")
+    parser.add_argument("--mission", action="store_true", help="Use P1/S1 and verify box lift")
+    parser.add_argument("--preview", nargs="?", type=int, const=8765, help="Read-only localhost HTTP port")
+    parser.add_argument("--debug-usb", help="Separate Pi USB serial mirror, e.g. /dev/ttyUSB0")
+    parser.add_argument("--debug-baud", type=int, default=921600)
+    parser.add_argument("--quiet", action="store_true", help="Disable per-frame stdout JSON")
     parser.add_argument("--center", type=float, default=0.0, help="Calibrated offset_x at the gripper center")
     parser.add_argument("--hfov", type=float, default=48.0, help="Horizontal FOV after rotation, degrees")
     parser.add_argument("--flip", action="store_true", help="Invert left/right for a mirrored installation")
     args = parser.parse_args()
+    if args.preview is not None and not 1 <= args.preview <= 65535:
+        parser.error("Expected --preview port between 1 and 65535")
+    if args.debug_usb:
+        device = Path(args.debug_usb).resolve()
+        if (not str(device).startswith(("/dev/ttyUSB", "/dev/ttyACM", "/dev/ttyGS")) or
+                device == Path(args.uart or "/dev/serial0").resolve() or args.debug_baud <= 0):
+            parser.error("Use a separate USB serial device, never the STM32 UART")
     if not -0.5 <= args.center <= 0.5 or not 10 <= args.hfov <= 110:
         parser.error("Expected --center in [-0.5,0.5] and --hfov in [10,110]")
     if args.frames < 0 or (args.jpeg and not args.frames):
@@ -233,16 +251,23 @@ def main():
     if not camera.set(cv2.CAP_PROP_CONVERT_RGB, 0):
         camera.release()
         raise RuntimeError("The camera needs to provide compressed MJPEG frames")
-    stream = LatestFrame(camera)
+    stream = LatestFrame(camera, mission=args.mission)
     stream.thread.start()
 
     sequence = 0
     processed = 0
     link = None
+    viewer = None
     try:
-        if args.uart:
+        if args.mission:
+            from mission_camera import MissionUART
+            link = MissionUART(args.uart or "/dev/serial0", center=args.center, hfov=args.hfov, flip=args.flip)
+        elif args.uart:
             from vision_uart import VisionUART
             link = VisionUART(args.uart, center=args.center, hfov=args.hfov, flip=args.flip)
+        if args.preview or args.debug_usb:
+            from mission_preview import start
+            viewer = start(args)
         while not args.frames or processed < args.frames:
             sequence, captured_at, frame = stream.next(sequence)
             if sequence <= max(6, args.fps // 3):
@@ -278,9 +303,14 @@ def main():
                 if overlay is not None:
                     color = (0, 160, 255) if clipped else (30, 245, 55)
                     cv2.polylines(overlay, [points], True, color, 4, cv2.LINE_AA)
-            if link is not None:
+            if args.mission:
+                link.publish(record, gray)
+            elif link is not None:
                 link.publish(record)
-            print(json.dumps(record), flush=True)
+            if viewer is not None:
+                viewer.publish(record, frame)
+            if not args.quiet:
+                print(json.dumps(record), flush=True)
             if overlay is not None:
                 cv2.line(overlay, (HEIGHT // 2, 0), (HEIGHT // 2, WIDTH - 1), (240, 240, 240), 2)
                 status = f"{record['state']}   x={record['offset_x']}"
