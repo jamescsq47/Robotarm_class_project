@@ -14,8 +14,9 @@ def encode(record, now_ms, *, center=0.0, hfov=48.0, flip=False):
     age = now_ms - captured if captured is not None else math.inf
     state = {"locked": 2, "partial": 1}.get(record.get("state"), 0)
     err = bearing = width = 0
-    if not 0 <= age <= 180:
-        state, age = 0, 999
+    # Report the detector's state independently of image latency. The MCU
+    # checks freshness. V1 reserves 999 for unknown or saturated age.
+    age = min(999, round(age)) if math.isfinite(age) and age >= 0 else 999
     if state:
         x = float(record["offset_x"])
         xs = [p[0] for p in record["corners_px"]]
@@ -28,7 +29,7 @@ def encode(record, now_ms, *, center=0.0, hfov=48.0, flip=False):
             err = round(x * 1000)
             bearing = round(math.degrees(math.atan(x * math.tan(math.radians(hfov / 2)))) * 10)
             width = span
-    body = f"V1 {seq} {state} {err} {bearing} {width} {round(age)}".encode("ascii")
+    body = f"V1 {seq} {state} {err} {bearing} {width} {age}".encode("ascii")
     return body + f" {binascii.crc_hqx(body, 0xffff):04X}\r\n".encode("ascii")
 
 
