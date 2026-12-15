@@ -33,13 +33,14 @@ def encode(record, now_ms, *, center=0.0, hfov=48.0, flip=False):
 
 
 class VisionUART:
-    def __init__(self, device, **geometry):
+    def __init__(self, device, *, failure_limit=5, **geometry):
         import serial
         self.port = serial.Serial(device, 115200, timeout=0.09, write_timeout=0.08, exclusive=True)
         self.port.reset_input_buffer()
         self.geometry = geometry
         self.last_report = -math.inf
         self.failures = 0
+        self.failure_limit = failure_limit
 
     def publish(self, record):
         now = time.monotonic()
@@ -56,8 +57,9 @@ class VisionUART:
         if now - self.last_report >= 1 or self.failures == 1:
             self.last_report = now
             print(f"uart {packet.strip()!r} -> {reply!r}", file=sys.stderr, flush=True)
-        if self.failures >= 5:
+        if self.failure_limit is not None and self.failures >= self.failure_limit:
             raise RuntimeError("Five missing or invalid STM32 acknowledgements; check USART2 and firmware")
+        return packet
 
     def close(self):
         self.port.close()

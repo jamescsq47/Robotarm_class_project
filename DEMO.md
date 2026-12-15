@@ -4,6 +4,25 @@
 
 ## 给树莓派同学
 
+### Windows 实时预览与联调
+
+本次实车使用 `track_red_color.py`。树莓派解压目录为 `~/vision/usb-9660638/red-box-pi`，电脑端使用已核验主机密钥的 USB SSH 连接。电脑需要 Python、OpenCV、NumPy 和 Pillow。在仓库根目录运行以下命令之一。
+
+```powershell
+python vision/电脑端/red_box_live.py --pi-red
+python vision/电脑端/red_box_live.py --pi-red --uart
+```
+
+第一条只预览。第二条同时发送视觉数据，先确认 STM32 处于观察模式。树莓派执行 `python3 track_red_color.py --preview --uart /dev/serial0`，终端按秒记录发送和应答。实时模式只保留最新待发帧，无应答时仍继续发送。检查 `OK V1` 后的帧号与发出帧号一致。窗口显示的锁定状态和最近一次串口应答可能来自不同帧。SSH 断开后需重新启动预览。
+
+颜色模式在旋转后选择最大的合格红色连通区域。矩形任一边触及图像边界时上报 partial。没有触边时上报 locked，可能选中场地内其他红色物体。对照实际画面确认目标。
+
+### 在树莓派终端单独运行
+
+本机已部署到 `~/vision/usb-9660638/red-box-pi`。进入目录后，`sh demo.sh --frames 30` 仅检查相机与 SIFT。加 `--color` 改用最大红色区域，适合单个红盒且背景无其他红物的场景。两种模式默认顺时针转 90°，原倒装可用 `--rotation 270`。加 `--raw-jpeg raw.jpg --jpeg result.jpg` 可同时保存最后一帧的原图和标注图。先确认车左侧目标的 offset_x 为负，右侧为正。
+
+确认接线并让 STM32 进入 `vision watch` 后，执行 `sh demo.sh --uart /dev/serial0`。脚本加载板上依赖并将参数传给 track_red_box.py。颜色模式需显式加 `--color`，它也会把其他红物当作目标。连续五次无有效应答会退出。不要同时运行两个摄像头程序。
+
 **电脑上拉取代码**。在已有仓库里执行下面的命令，然后只把 `vision/red-box-pi.zip` 复制到 U 盘。把压缩包从 U 盘拷到树莓派本地的新目录，进入该目录打开终端。
 
 ```bash

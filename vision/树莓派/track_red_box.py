@@ -202,26 +202,44 @@ class BoxTracker:
             self.state = gray, anchors, points, quad
 
 
+def upright_points(points, rotation):
+    x, y = np.asarray(points).T
+    if rotation == 270:
+        return np.stack((y, WIDTH - 1 - x), axis=-1)
+    return np.stack((HEIGHT - 1 - y, x), axis=-1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, help="Use a single custom reference")
     parser.add_argument("--fps", type=int, choices=(30, 60), default=30)
     parser.add_argument("--frames", type=int, default=0, help="Stop after this many processed frames")
     parser.add_argument("--jpeg", type=Path, help="Save the final processed frame with its own result")
+    parser.add_argument("--raw-jpeg", type=Path, help="Save the same unmarked sensor frame")
+    parser.add_argument("--color", action="store_true", help="Use the largest compact red region instead of SIFT")
     parser.add_argument("--uart", help="Send observations to STM32, e.g. /dev/serial0")
+    parser.add_argument("--rotation", type=int, choices=(90, 270), default=90,
+                        help="Clockwise degrees from sensor to upright view")
     parser.add_argument("--center", type=float, default=0.0, help="Calibrated offset_x at the gripper center")
     parser.add_argument("--hfov", type=float, default=48.0, help="Horizontal FOV after rotation, degrees")
     parser.add_argument("--flip", action="store_true", help="Invert left/right for a mirrored installation")
     args = parser.parse_args()
     if not -0.5 <= args.center <= 0.5 or not 10 <= args.hfov <= 110:
         parser.error("Expected --center in [-0.5,0.5] and --hfov in [10,110]")
-    if args.frames < 0 or (args.jpeg and not args.frames):
+    if args.frames < 0 or ((args.jpeg or args.raw_jpeg) and not args.frames):
         parser.error("--frames must be positive when saving a JPEG")
+    if args.raw_jpeg and args.jpeg and args.raw_jpeg.resolve() == args.jpeg.resolve():
+        parser.error("Use separate paths for raw and annotated JPEGs")
+    if args.color and args.reference:
+        parser.error("--reference applies only to SIFT")
 
     cv2.setNumThreads(2)
     reference = Path(__file__).with_name("red_box_reference.jpg")
     start_reference = reference.with_name("red_box_reference_start.jpg")
-    tracker = BoxTracker(args.reference) if args.reference else BoxTracker(reference, start_reference)
+    if args.color:
+        from track_red_color import observe
+    else:
+        tracker = BoxTracker(args.reference) if args.reference else BoxTracker(reference, start_reference)
     camera = cv2.VideoCapture(0, cv2.CAP_V4L2)
     if not camera.isOpened():
         raise RuntimeError("Could not open /dev/video0")
@@ -248,10 +266,14 @@ def main():
             if sequence <= max(6, args.fps // 3):
                 continue
             started = time.monotonic()
-            gray = cv2.imdecode(frame, cv2.IMREAD_GRAYSCALE)
-            if gray is None or gray.shape != (HEIGHT, WIDTH):
+            image = cv2.imdecode(frame, cv2.IMREAD_COLOR if args.color else cv2.IMREAD_GRAYSCALE)
+            if image is None or image.shape[:2] != (HEIGHT, WIDTH):
                 raise RuntimeError("Expected a 640 x 480 MJPEG frame from /dev/video0")
-            mode, result = tracker.update(gray, started)
+            if args.color:
+                color_record = observe(image, sequence, captured_at, args.rotation)
+                mode, result = "red", None
+            else:
+                mode, result = tracker.update(image, started)
             finished = time.monotonic()
             latency = (finished - captured_at) * 1000
             record = {
@@ -262,22 +284,28 @@ def main():
                 "frame_ms": round(latency, 2) if 0 <= latency < 2000 else None,
             }
             overlay = None
+            if args.color:
+                record.update(color_record)
+            if args.raw_jpeg and processed + 1 == args.frames:
+                args.raw_jpeg.write_bytes(frame.tobytes())
             if args.jpeg and processed + 1 == args.frames:
-                overlay = cv2.rotate(cv2.imdecode(frame, cv2.IMREAD_COLOR), cv2.ROTATE_90_CLOCKWISE)
+                turn = cv2.ROTATE_90_CLOCKWISE if args.rotation == 90 else cv2.ROTATE_90_COUNTERCLOCKWISE
+                overlay = cv2.rotate(cv2.imdecode(frame, cv2.IMREAD_COLOR), turn)
             if result is not None:
                 quad, center, _, _ = result
-                oriented = np.column_stack((HEIGHT - 1 - quad[:, 1], quad[:, 0]))
+                oriented = upright_points(quad, args.rotation)
                 clipped = np.any(quad < 0) or np.any(quad >= [WIDTH, HEIGHT])
-                offset = (HEIGHT - 1 - center[1] - (HEIGHT - 1) / 2) / (HEIGHT / 2)
+                upright_center = upright_points(center, args.rotation)
+                offset = (upright_center[0] - (HEIGHT - 1) / 2) / (HEIGHT / 2)
                 points = np.round(oriented).astype(np.int32)
-                center_px = np.round([HEIGHT - 1 - center[1], center[0]]).astype(np.int32)
+                center_px = np.round(upright_center).astype(np.int32)
                 record.update(
                     state="partial" if clipped else "locked", offset_x=round(float(offset), 4),
                     center_px=center_px.tolist(), corners_px=points.tolist(),
                 )
-                if overlay is not None:
-                    color = (0, 160, 255) if clipped else (30, 245, 55)
-                    cv2.polylines(overlay, [points], True, color, 4, cv2.LINE_AA)
+            if overlay is not None and record["corners_px"] is not None:
+                color = (0, 160, 255) if record["state"] == "partial" else (30, 245, 55)
+                cv2.polylines(overlay, [np.int32(record["corners_px"])], True, color, 2, cv2.LINE_AA)
             if link is not None:
                 link.publish(record)
             print(json.dumps(record), flush=True)
