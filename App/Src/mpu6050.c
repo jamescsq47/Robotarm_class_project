@@ -5,6 +5,7 @@
 #define RAW_START 0x3BU
 #define IO_TIMEOUT_MS 4U
 #define SAMPLE_PERIOD_MS 50U
+#define FAST_PERIOD_MS 10U
 #define RETRY_MS 2000U
 
 typedef enum { PROBE, SENSOR_RESET, CONFIGURE, SAMPLE, RETRY } State;
@@ -71,9 +72,11 @@ void MPU6050_Begin(I2C_HandleTypeDef *i2c, uint32_t now)
   wait_ms = 0U;
 }
 
-void MPU6050_Process(uint32_t now)
+void MPU6050_Process(uint32_t now, bool fast)
 {
-  if (now - wait_started < wait_ms) return;
+  /* Switch immediately, even if a normal 50 ms interval was pending. */
+  uint32_t interval = fast && state == SAMPLE ? FAST_PERIOD_MS : wait_ms;
+  if (now - wait_started < interval) return;
   switch (state) {
     case PROBE:
       if (Read(WHO_AM_I, &identity, 1U) && ((identity & 0x7EU) == 0x68U || identity == 0x70U)) {

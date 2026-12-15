@@ -63,10 +63,12 @@ MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 128K
 CCMRAM (xrw)      : ORIGIN = 0x10000000, LENGTH = 64K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 1024K
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 896K
+HEADING_STORE (r) : ORIGIN = 0x080E0000, LENGTH = 128K
 }
 
 /* Define output sections */
+__heading_store = ORIGIN(HEADING_STORE);
 SECTIONS
 {
   /* The startup code goes first into FLASH */

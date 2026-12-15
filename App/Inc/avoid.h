@@ -8,6 +8,8 @@ typedef struct {
   int32_t heading_deg;
   int32_t target_deg;
   uint32_t distance_mm;
+  uint32_t speed_mm_s;
+  const char *odometry;
   uint32_t scan_period_ms;
   bool has_goal;
   int32_t x_mm, y_mm;
@@ -33,6 +35,7 @@ typedef struct {
   AvoidPathReport paths[AVOID_PATH_COUNT], rejoin;
   AvoidPath rejoin_path;
   uint32_t frame_id, completed_ms;
+  uint32_t pass_mm;
   uint16_t span_deg, left_deg, right_deg;
   int16_t center_deg;
   unsigned switch_votes;
@@ -43,8 +46,10 @@ typedef struct {
 void Avoid_Init(void);
 void Avoid_Start(int16_t heading_deg, uint32_t now);
 void Avoid_Goto(int16_t x_mm, int16_t y_mm, uint32_t now);
+void Avoid_MissionGoto(int16_t x_mm, int16_t y_mm, uint16_t radius_mm, uint32_t now);
 void Avoid_Stop(void);
 void Avoid_Process(uint32_t now);
 bool Avoid_IsActive(void);
+bool Avoid_NeedsFastImu(void);
 AvoidStatus Avoid_GetStatus(void);
 AvoidDecision Avoid_GetDecision(void);

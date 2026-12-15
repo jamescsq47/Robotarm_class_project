@@ -30,8 +30,14 @@
 #define START_HISTORY_FRAMES 2U
 #define BIAS_SAMPLES 20U
 #define ALIGN_TIMEOUT_MS 1200U
-#define ALIGN_DUTY 60
-#define SPEED_AT_35_MPS 0.30f
+#define GOTO_ALIGN_TIMEOUT_MS 1800U
+#define GOTO_TURN_GRACE_MS 400U
+#define ALIGN_DUTY 40
+#define ACCEL_TO_MPS2 (9.80665f / 16384.0f)
+#define ACCEL_DEADBAND_COUNTS (0.004f * 16384.0f)
+#define START_SPEED_MPS 0.015f
+#define STOP_SPEED_MPS 0.010f
+#define LAUNCH_HISTORY_SIZE (GOTO_ALIGN_TIMEOUT_MS / 10U + 2U)
 #define MAX_GAP_DEG 4U
 #define STRAIGHT_DUTY 35
 #define TURN_OUTER_DUTY 100
@@ -51,6 +57,8 @@
 #define UNFILTERED_NEAR_MM 250U
 #define OBSTACLE_RANGE_MM 1000U
 #define ARRIVAL_RADIUS_M 0.12f
+static float arrival_radius = ARRIVAL_RADIUS_M;
+static bool mission_path;
 #define PROGRESS_PERIOD_MS 5000U
 #define DETOUR_GRACE_MS 5000U
 #define MIN_PROGRESS_M 0.025f
@@ -79,7 +87,7 @@ static uint16_t rejoin_limit[2][RP_BINS];
 static float ray_cos[RP_BINS], ray_sin[RP_BINS];
 static State state;
 static AvoidPath previous_path, bypass_path;
-static bool passing, settling;
+static bool passing, settling, returning_to_goal;
 static uint32_t settle_started_ms;
 static float pass_start_m;
 static uint32_t pass_start_ms;
@@ -100,12 +108,28 @@ static float bias_z;
 static float mean_accel[3], mean_gyro[3];
 static MPU6050_RawData stationary;
 static uint32_t align_started_ms;
-static bool needs_alignment, radar_only;
-static float heading, target_heading, speed, distance;
+static bool needs_alignment, radar_only, weak_axis;
+static float heading, target_heading;
 static float previous_yaw_rate;
+typedef struct {
+  float speed, distance, x, y;
+  float pending_dv, pending_m, pending_time;
+  unsigned positive_samples;
+} Travel;
+typedef struct {
+  int16_t x, y, z;
+  uint16_t elapsed_ms;
+  float mid_heading;
+} MotionSample;
+static Travel travel, before_alignment;
+static MotionSample launch_history[LAUNCH_HISTORY_SIZE];
+static unsigned launch_count;
+static float travel_axis[3];
+static bool axis_valid;
+static uint32_t motion_started_ms;
 static bool has_goal;
 static int16_t goal_x_mm, goal_y_mm;
-static float x_m, y_m, remaining, travel_limit, progress_remaining;
+static float remaining, travel_limit, progress_remaining;
 static bool detour_grace;
 static uint32_t progress_ms;
 
@@ -154,8 +178,8 @@ void Avoid_Init(void)
     for (AvoidPath path = AVOID_LEFT; path <= AVOID_RIGHT; ++path)
       rejoin_limit[path - AVOID_LEFT][i] = start_limit[i];
   }
-  for (unsigned travel = PATH_STEP_MM; travel <= STRAIGHT_LOOKAHEAD_MM; travel += PATH_STEP_MM) {
-    IncludeFootprint(limit[AVOID_STRAIGHT], (float)travel, 0.0f, 0.0f, straight_clearance);
+  for (unsigned step_mm = PATH_STEP_MM; step_mm <= STRAIGHT_LOOKAHEAD_MM; step_mm += PATH_STEP_MM) {
+    IncludeFootprint(limit[AVOID_STRAIGHT], (float)step_mm, 0.0f, 0.0f, straight_clearance);
   }
   for (AvoidPath path = AVOID_LEFT; path <= AVOID_RIGHT; ++path) {
     /* The inside wheel coasts. Cover the nominal pivot and a wider sweep. */
@@ -387,6 +411,7 @@ static AvoidClearance ChoosePath(PathRanges ranges, AvoidDecision *report, Avoid
    * degrees at the edge of the sensor field does not imply a safe tangent. */
   bool turning = wide || report->edge_near;
   bool straight_clear = straight == AVOID_CLEAR && !turning;
+  if (!straight_clear) returning_to_goal = false;
   if (bypass_path != AVOID_STRAIGHT) {
     /* Once the forward path opens, commit to straight travel. Recheck
      * the collision envelope every scan, even during the hold. */
@@ -413,30 +438,39 @@ static AvoidClearance ChoosePath(PathRanges ranges, AvoidDecision *report, Avoid
     }
   }
   if (straight_clear && bypass_path != AVOID_STRAIGHT) {
-    /* Keep rolling past the obstacle until the turn back also has room. */
+    /* For goto, a side echo only matters if it intersects the swept path.
+     * Continuous avoidance retains its original side-visibility check. */
     AvoidPath rejoin = bypass_path == AVOID_LEFT ? AVOID_RIGHT : AVOID_LEFT;
+    if (has_goal && fabsf(error) > GOAL_STRAIGHT_DEG)
+      rejoin = error > 0.0f ? AVOID_LEFT : AVOID_RIGHT;
     report->rejoin_path = rejoin;
     report->rejoin = CheckEnvelope(rejoin_limit[rejoin - AVOID_LEFT], ranges);
-    bool still_visible = report->span_deg > 0U &&
+    bool still_visible = !has_goal && report->span_deg > 0U &&
                          (bypass_path == AVOID_LEFT ? report->center_deg > 0 : report->center_deg < 0);
     if (!passing) {
       passing = true;
-      pass_start_m = distance;
+      pass_start_m = travel.distance;
       pass_start_ms = report->completed_ms;
     }
     uint32_t elapsed = report->completed_ms - pass_start_ms;
+    report->pass_mm = (uint32_t)fminf((travel.distance - pass_start_m) * 1000.0f, 4000000000.0f);
     bool passed = radar_only ? elapsed >= RADAR_PASS_MS :
-                  elapsed >= PASS_CONFIRM_MS && distance - pass_start_m >= PASS_DISTANCE_M;
+                  elapsed >= PASS_CONFIRM_MS && travel.distance - pass_start_m >= PASS_DISTANCE_M;
     if (!passed || report->rejoin.clearance != AVOID_CLEAR || still_visible) {
+      if (!passed)
+        report->reason = radar_only || elapsed < PASS_CONFIRM_MS ? "pass_time" : "pass_distance";
+      else report->reason = report->rejoin.clearance != AVOID_CLEAR ? "rejoin_unsafe" : "side_echo";
       *chosen = AVOID_STRAIGHT;
       return AVOID_CLEAR;
     }
     passing = false;
+    returning_to_goal = has_goal;
     bypass_path = AVOID_STRAIGHT;
   }
   /* Wait for the inner motor to ramp back to 35% before another
    * heading correction. Obstacles always preempt this interval. */
   if (straight_clear && settling && report->completed_ms - settle_started_ms < STEER_SETTLE_MS) {
+    report->reason = "settling";
     *chosen = AVOID_STRAIGHT;
     return AVOID_CLEAR;
   }
@@ -451,8 +485,21 @@ static AvoidClearance ChoosePath(PathRanges ranges, AvoidDecision *report, Avoid
       /* Once the forward corridor opens, rejoin the goal bearing as soon
        * as the corresponding turn is clear. Then finish driving straight. */
       AvoidPath toward_goal = error > 0.0f ? AVOID_LEFT : AVOID_RIGHT;
+      if (fabsf(error) <= GOAL_STRAIGHT_DEG) returning_to_goal = false;
+      if (returning_to_goal && report->rejoin_path != toward_goal) {
+        /* Keep checking the long arc on later scans until aligned. */
+        report->rejoin_path = toward_goal;
+        report->rejoin = CheckEnvelope(rejoin_limit[toward_goal - AVOID_LEFT], ranges);
+        if (report->rejoin.clearance != AVOID_CLEAR) {
+          report->reason = "rejoin_unsafe";
+          *chosen = AVOID_STRAIGHT;
+          return AVOID_CLEAR;
+        }
+      }
       *chosen = fabsf(error) > GOAL_STRAIGHT_DEG && report->paths[toward_goal].clearance == AVOID_CLEAR
                 ? toward_goal : AVOID_STRAIGHT;
+      if (*chosen == AVOID_STRAIGHT)
+        report->reason = fabsf(error) <= GOAL_STRAIGHT_DEG ? "goal_band" : "goal_turn_blocked";
       return AVOID_CLEAR;
     }
   }
@@ -495,13 +542,15 @@ static void Halt(State next)
 {
   switch_votes = 0U;
   MX1919_Stop();
+  travel.speed = travel.pending_dv = travel.pending_m = travel.pending_time = 0.0f;
+  travel.positive_samples = 0U;
   if (state == ALIGNING) ImuPose_CancelCalibration();
   if (next == BLOCKED) {
     /* Keep pose and destination, but discard motion and stale scan votes. */
     frame_id = decision.frame_id;
     history_count = history_next = clearance_count = 0U;
-    speed = previous_yaw_rate = 0.0f;
-    settling = passing = detour_grace = false;
+    previous_yaw_rate = 0.0f;
+    settling = passing = returning_to_goal = detour_grace = false;
     previous_path = bypass_path = AVOID_STRAIGHT;
   }
   state = next;
@@ -509,6 +558,8 @@ static void Halt(State next)
 
 static void Begin(uint32_t now)
 {
+  mission_path = false;
+  arrival_radius = ARRIVAL_RADIUS_M;
   ImuPose_CancelCalibration();
   switch_votes = 0U;
   state = CALIBRATING;
@@ -521,11 +572,13 @@ static void Begin(uint32_t now)
   bias_count = 0U;
   bias_z = 0.0f;
   needs_alignment = !ImuPose_GetStatus(now).forward_known;
+  weak_axis = axis_valid = false;
   radar_only = false;
-  heading = distance = speed = x_m = y_m = 0.0f;
+  heading = 0.0f;
+  travel = (Travel){0};
   previous_yaw_rate = 0.0f;
   has_sample = false;
-  settling = passing = false;
+  settling = passing = returning_to_goal = false;
   previous_path = bypass_path = AVOID_STRAIGHT;
   detour_grace = false;
   if (Lidar_FreshScan(now) == NULL) Lidar_Request(true);
@@ -540,7 +593,7 @@ void Avoid_Start(int16_t heading_deg, uint32_t now)
 
 static void UpdateGoal(void)
 {
-  float dx = goal_x_mm * 0.001f - x_m, dy = goal_y_mm * 0.001f - y_m;
+  float dx = goal_x_mm * 0.001f - travel.x, dy = goal_y_mm * 0.001f - travel.y;
   target_heading = atan2f(dy, dx);
   remaining = hypotf(dx, dy);
 }
@@ -555,6 +608,13 @@ void Avoid_Goto(int16_t x_mm, int16_t y_mm, uint32_t now)
   travel_limit = remaining + MAX_DETOUR_M;
 }
 
+void Avoid_MissionGoto(int16_t x_mm, int16_t y_mm, uint16_t radius_mm, uint32_t now)
+{
+  Avoid_Goto(x_mm,y_mm,now);
+  arrival_radius = radius_mm * 0.001f;
+  mission_path = true;
+}
+
 bool Avoid_IsActive(void)
 {
   return state == CALIBRATING || state == WAIT_RADAR || state == WAIT_CLEAR || state == ALIGNING ||
@@ -566,34 +626,91 @@ void Avoid_Stop(void)
   if (Avoid_IsActive()) Halt(IDLE);
 }
 
-static void Integrate(const MPU6050_RawData *imu, float dt)
+bool Avoid_NeedsFastImu(void)
 {
-  float yaw_rate = (imu->gyro_z - bias_z) * (RAD_PER_DEG / 131.0f);
+  return !radar_only && (state == ALIGNING || state == DRIVING);
+}
+
+static void IntegrateTravel(const MotionSample *sample)
+{
+  /* Ground vehicle, forward only. The axis is orthogonal to measured up.
+   * Subtract the three-axis stationary mean before projecting. */
+  float counts = (sample->x - mean_accel[0]) * travel_axis[0] +
+                 (sample->y - mean_accel[1]) * travel_axis[1] +
+                 (sample->z - mean_accel[2]) * travel_axis[2];
+  float dt = sample->elapsed_ms * 0.001f;
+  float dv = fabsf(counts) < ACCEL_DEADBAND_COUNTS ? 0.0f : counts * ACCEL_TO_MPS2 * dt;
+  float next_speed = travel.speed + dv;
+  float advance;
+  if (travel.speed == 0.0f) {
+    /* Reject a lone shock and alternating vibration at rest. */
+    if (travel.pending_time + dt > 0.3501f) {
+      travel.pending_time = travel.pending_dv = travel.pending_m = 0.0f;
+      travel.positive_samples = 0U;
+    }
+    if (!travel.positive_samples && dv <= 0.0f) return;
+    travel.pending_time += dt;
+    travel.pending_m += (travel.pending_dv + 0.5f * dv) * dt;
+    travel.pending_dv += dv;
+    if (travel.pending_dv <= 0.0f) {
+      travel.pending_time = travel.pending_dv = travel.pending_m = 0.0f;
+      travel.positive_samples = 0U;
+      return;
+    }
+    if (dv > 0.0f) ++travel.positive_samples;
+    if (travel.pending_dv < START_SPEED_MPS || travel.positive_samples < 2U) return;
+    next_speed = travel.pending_dv;
+    advance = fmaxf(travel.pending_m, 0.0f);
+    travel.pending_time = travel.pending_dv = travel.pending_m = 0.0f;
+    travel.positive_samples = 0U;
+  } else {
+    /* Zero longitudinal acceleration also occurs at constant speed. */
+    if (next_speed < STOP_SPEED_MPS) next_speed = 0.0f;
+    advance = (travel.speed + next_speed) * (0.5f * dt);
+  }
+  travel.distance += advance;
+  travel.x += advance * cosf(sample->mid_heading);
+  travel.y += advance * sinf(sample->mid_heading);
+  travel.speed = next_speed;
+}
+
+static void Integrate(MPU6050_RawData imu, uint32_t elapsed)
+{
+  /* The first interval may straddle the stationary start checks. */
+  if (elapsed > sample_ms - motion_started_ms) elapsed = sample_ms - motion_started_ms;
+  if (!elapsed) return;
+  float dt = elapsed * 0.001f;
+  MotionSample motion = {imu.accel_x, imu.accel_y, imu.accel_z, (uint16_t)elapsed, 0.0f};
+  ImuPose_TransformSample(&imu);
+  float yaw_rate = (imu.gyro_z - bias_z) * (RAD_PER_DEG / 131.0f);
   float turn = (previous_yaw_rate + yaw_rate) * (0.5f * dt);
-  float mid = heading + 0.5f * turn;
+  motion.mid_heading = heading + 0.5f * turn;
   heading = Wrap(heading + turn);
   previous_yaw_rate = yaw_rate;
 
-  /* Open-loop estimate from applied PWM, including the motor ramp.
-   * A one-wheel pivot advances by half the track times the yaw change.
-   * Cap it by the drive estimate so a gyro spike cannot add travel. */
-  int left = MX1919_GetApplied(0U), right = MX1919_GetApplied(1U);
-  float next_speed = fmaxf(0.0f, (left + right) * (SPEED_AT_35_MPS / 70.0f));
-  if (left == 0 || right == 0)
-    next_speed = fminf(next_speed, fabsf(yaw_rate) * WHEEL_TRACK_MM * 0.0005f);
-  float advance = (speed + next_speed) * (0.5f * dt);
-  distance += advance;
-  x_m += advance * cosf(mid);
-  y_m += advance * sinf(mid);
-  speed = next_speed;
+  if (state == ALIGNING) {
+    /* A better launch axis can arrive after the acceleration pulse.
+     * Replay from the same origin, never adding the launch twice. */
+    if (launch_count >= LAUNCH_HISTORY_SIZE) {
+      Halt(IMU_LOST);
+      return;
+    }
+    launch_history[launch_count++] = motion;
+    axis_valid = ImuPose_GetTravelAxis(travel_axis);
+    if (!axis_valid) return;
+    travel = before_alignment;
+    for (unsigned i = 0; i < launch_count; ++i) IntegrateTravel(&launch_history[i]);
+  } else if (axis_valid) {
+    IntegrateTravel(&motion);
+  }
 }
 
 static bool CheckGoal(uint32_t now)
 {
   UpdateGoal();
-  if (remaining <= ARRIVAL_RADIUS_M) {
+  if (remaining <= arrival_radius) {
     Halt(ARRIVED);
-  } else if (distance > travel_limit ||
+  } else if (travel.distance > travel_limit ||
              (remaining < 0.35f && fabsf(Wrap(target_heading - heading)) > 90.0f * RAD_PER_DEG)) {
     Halt(GOAL_MISSED);
   } else if (progress_remaining - remaining >= MIN_PROGRESS_M) {
@@ -644,7 +761,8 @@ static void CollectBias(const MPU6050_RawData *imu, uint32_t elapsed)
     .accel_z = (int16_t)lroundf(mean_accel[2]), .gyro_x = (int16_t)lroundf(mean_gyro[0]),
     .gyro_y = (int16_t)lroundf(mean_gyro[1]), .gyro_z = (int16_t)lroundf(mean_gyro[2])
   };
-  if (needs_alignment) ImuPose_SetStillReference(&stationary);
+  needs_alignment = !ImuPose_RefreshStillReference(&stationary);
+  axis_valid = ImuPose_GetTravelAxis(travel_axis);
   SetBias();
   state = WAIT_RADAR;
 }
@@ -658,6 +776,8 @@ static void UseRadarOnly(void)
 {
   if (state == ALIGNING) ImuPose_CancelCalibration();
   radar_only = true;
+  axis_valid = false;
+  travel.speed = 0.0f;
   heading = 0.0f;
   state = WAIT_RADAR;
 }
@@ -669,9 +789,12 @@ static void ApplyPath(AvoidPath path, uint32_t now)
     progress_remaining = remaining;
   }
   int16_t duty = path == AVOID_STRAIGHT ? STRAIGHT_DUTY : TURN_OUTER_DUTY;
+  /* With cached axes, use the same launch duty until the next scan. */
+  if (has_goal && state == WAIT_CLEAR && path == AVOID_STRAIGHT) duty = ALIGN_DUTY;
   int16_t left = path == AVOID_LEFT ? 0 : duty;
   int16_t right = path == AVOID_RIGHT ? 0 : duty;
-  if (state == WAIT_CLEAR || state == BLOCKED) MX1919_StartDuty(left, right);
+  if (mission_path && path != previous_path) MX1919_Stop();
+  if (mission_path || state == WAIT_CLEAR || state == BLOCKED) MX1919_StartDuty(left, right);
   else MX1919_SetDuty(left, right);
   if (path != AVOID_STRAIGHT) settling = false;
   else if (previous_path != AVOID_STRAIGHT) {
@@ -764,8 +887,12 @@ static void CheckStartup(const RpScan *scan, uint32_t now)
   if (clearance_count < CLEARANCE_FRAMES) ++clearance_count;
   if (clearance_count < CLEARANCE_FRAMES || latest != AVOID_CLEAR || latest_path != path || latest_align != align) return;
 
+  motion_started_ms = now;
   if (align) {
     align_started_ms = now;
+    before_alignment = travel;
+    launch_count = 0U;
+    axis_valid = false;
     ImuPose_CalibrateForwardAuto(now);
     MX1919_StartDuty(ALIGN_DUTY, ALIGN_DUTY);
     state = ALIGNING;
@@ -810,8 +937,8 @@ void Avoid_Process(uint32_t now)
         Halt(IMU_LOST);
         return;
       }
-      ImuPose_TransformSample(&imu);
-      Integrate(&imu, elapsed * 0.001f);
+      Integrate(imu, elapsed);
+      if (!Avoid_IsActive()) return;
       if (state == DRIVING && has_goal && !CheckGoal(now)) return;
     }
   }
@@ -819,7 +946,7 @@ void Avoid_Process(uint32_t now)
     if (start_expired) Halt(IMU_LOST);
     return;
   }
-  if (state == WAIT_RADAR && has_goal && remaining <= ARRIVAL_RADIUS_M) {
+  if (state == WAIT_RADAR && has_goal && remaining <= arrival_radius) {
     Halt(ARRIVED);
     return;
   }
@@ -837,6 +964,14 @@ void Avoid_Process(uint32_t now)
     return;
   }
   if (state == ALIGNING) {
+    ImuPoseStatus pose = ImuPose_GetStatus(now);
+    if (has_goal) {
+      UpdateGoal();
+      if (!pose.yaw_valid) {
+        Halt(IMU_LOST);
+        return;
+      }
+    }
     if (!decision.has_frame || decision.frame_id != scan->frame_id)
       EvaluatePaths(&decision, scan, (PathRanges){filtered_mm, scan->sampled});
     AvoidClearance straight = decision.paths[AVOID_STRAIGHT].clearance;
@@ -848,18 +983,43 @@ void Avoid_Process(uint32_t now)
         Halt(straight == AVOID_UNKNOWN ? SCAN_UNKNOWN : BLOCKED);
         return;
       }
-    } else if (ImuPose_GetStatus(now).forward_known) {
+    } else if (pose.forward_known) {
       needs_alignment = false;
       SetBias();
-      if (has_goal) UpdateGoal();
+    } else if (has_goal) {
+      /* Do not drive straight past a short goal or a developing obstacle
+       * just to finish identifying the accelerometer's forward axis. */
+      bool near_goal = remaining <= arrival_radius ||
+                       (remaining < 0.35f && fabsf(Wrap(target_heading - heading)) > 90.0f * RAD_PER_DEG);
+      bool turn_needed = (decision.in_path && decision.span_deg >= TURN_SPAN_DEG) ||
+                         fabsf(heading) > GOAL_STRAIGHT_DEG * RAD_PER_DEG ||
+                         (now - align_started_ms >= GOTO_TURN_GRACE_MS &&
+                          fabsf(Wrap(target_heading - heading)) > GOAL_STRAIGHT_DEG * RAD_PER_DEG);
+      bool launch_seen = pose.launch_detected && axis_valid && travel.speed > 0.0f;
+      if (!near_goal && now - align_started_ms < GOTO_ALIGN_TIMEOUT_MS &&
+          !(turn_needed && launch_seen)) return;
+      ImuPose_EndAuto();
+      if (!launch_seen) {
+        Halt(ALIGN_FAILED);
+        return;
+      }
+      /* Use the best measured launch direction for this trip only. */
+      weak_axis = true;
+      needs_alignment = false;
     } else if (now - align_started_ms >= ALIGN_TIMEOUT_MS) {
       if (!AllowsRadarOnly()) {
+        ImuPose_EndAuto();
         Halt(ALIGN_FAILED);
         return;
       }
       UseRadarOnly();
     } else {
       return;
+    }
+    if (has_goal) {
+      progress_ms = now;
+      progress_remaining = remaining;
+      if (!CheckGoal(now)) return;
     }
   }
   if (state == DRIVING && frame_id == scan->frame_id) return;
@@ -887,7 +1047,7 @@ AvoidDecision Avoid_GetDecision(void)
   report.reason = report.state;
   if (state == DRIVING) {
     if (report.switch_votes >= SWITCH_FRAMES) report.reason = "switch";
-    else if (previous_path == AVOID_STRAIGHT) report.reason = "straight";
+    else if (previous_path == AVOID_STRAIGHT) report.reason = decision.reason ? decision.reason : "straight";
     else if (report.paths[AVOID_STRAIGHT].clearance == AVOID_OBSTACLE) report.reason = "blocked";
     else if (report.in_path && report.span_deg >= TURN_SPAN_DEG) report.reason = "span";
     else if (report.edge_near) report.reason = "edge";
@@ -900,14 +1060,16 @@ AvoidDecision Avoid_GetDecision(void)
 AvoidStatus Avoid_GetStatus(void)
 {
   return (AvoidStatus){
-    .state = state_names[state], .mode = radar_only ? "radar" : (needs_alignment ? "auto" : "imu"),
+    .state = state_names[state], .mode = radar_only ? "radar" : weak_axis ? "imu_weak" : needs_alignment ? "auto" : "imu",
     .heading_deg = (int32_t)roundf(heading / RAD_PER_DEG),
     .target_deg = (int32_t)roundf(target_heading / RAD_PER_DEG),
-    .distance_mm = (uint32_t)fminf(distance * 1000.0f, 4000000000.0f),
+    .distance_mm = (uint32_t)fminf(travel.distance * 1000.0f, 4000000000.0f),
+    .speed_mm_s = (uint32_t)lroundf(travel.speed * 1000.0f),
+    .odometry = axis_valid ? "imu" : "none",
     .scan_period_ms = scan_period_ms,
     .has_goal = has_goal,
-    .x_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(x_m * 1000.0f, 2.0e9f))),
-    .y_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(y_m * 1000.0f, 2.0e9f))),
+    .x_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(travel.x * 1000.0f, 2.0e9f))),
+    .y_mm = (int32_t)roundf(fmaxf(-2.0e9f, fminf(travel.y * 1000.0f, 2.0e9f))),
     .goal_x_mm = has_goal ? goal_x_mm : 0, .goal_y_mm = has_goal ? goal_y_mm : 0,
     .remaining_mm = has_goal ? (uint32_t)roundf(remaining * 1000.0f) : 0U
   };

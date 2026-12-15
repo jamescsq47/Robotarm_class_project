@@ -116,6 +116,7 @@ void Arm_Process(uint32_t now)
 
 bool Arm_IsEnabled(void) { return enabled; }
 bool Arm_IsBusy(void) { return phase != IDLE; }
+bool Arm_Lifting(void) { return picking && pick_index >= 3U; }
 
 void Arm_GetPose(int16_t pose[SERVO_COUNT])
 {

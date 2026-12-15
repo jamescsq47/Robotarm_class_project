@@ -15,4 +15,5 @@ ArmResult Arm_Move(const int16_t pose[SERVO_COUNT], uint32_t duration_ms, uint32
 ArmResult Arm_Pick(uint32_t now);
 bool Arm_IsEnabled(void);
 bool Arm_IsBusy(void);
+bool Arm_Lifting(void);
 void Arm_GetPose(int16_t pose[SERVO_COUNT]);

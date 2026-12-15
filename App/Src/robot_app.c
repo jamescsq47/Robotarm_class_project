@@ -10,6 +10,8 @@
 #include "mpu6050.h"
 #include "mx1919.h"
 #include "serial_link.h"
+#include "vision_pick.h"
+#include "mission.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -36,6 +38,8 @@ static uint8_t pi_monitor_head, pi_monitor_count;
 static uint32_t pi_monitor_dropped;
 static bool pi_monitor_enabled;
 static bool avoid_monitor_enabled;
+static bool vision_monitor;
+static uint32_t vision_report_ms;
 static uint32_t avoid_report_ms;
 static unsigned avoid_report_votes;
 static const char *avoid_report_state, *avoid_report_action;
@@ -87,6 +91,8 @@ static void PiMonitorCommand(SerialLink link, CommandKind kind)
 
 static void CarStop(void)
 {
+  Mission_Stop();
+  Vision_Stop();
   car_active = false;
   ImuPose_CancelCalibration();
   if (Avoid_IsActive()) Avoid_Stop();
@@ -137,20 +143,21 @@ static void ArmStatus(SerialLink link)
 
 static void AvoidStatusReply(SerialLink link)
 {
-  char text[240];
+  char text[288];
   AvoidStatus status = Avoid_GetStatus();
   if (status.has_goal) {
     (void)snprintf(text, sizeof(text),
-      "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu x_mm=%ld y_mm=%ld goal_mm=%d,%d remaining_mm=%lu mode=%s scan_period_ms=%lu\r\n",
+      "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu x_mm=%ld y_mm=%ld goal_mm=%d,%d remaining_mm=%lu mode=%s scan_period_ms=%lu odom=%s speed_mm_s=%lu\r\n",
       status.state, (long)status.heading_deg, (long)status.target_deg,
       (unsigned long)status.distance_mm, (long)status.x_mm, (long)status.y_mm,
       (int)status.goal_x_mm, (int)status.goal_y_mm, (unsigned long)status.remaining_mm, status.mode,
-      (unsigned long)status.scan_period_ms);
+      (unsigned long)status.scan_period_ms, status.odometry, (unsigned long)status.speed_mm_s);
   } else {
     (void)snprintf(text, sizeof(text),
-      "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu mode=%s scan_period_ms=%lu\r\n",
+      "DATA AVOID state=%s heading_deg=%ld target_deg=%ld distance_est_mm=%lu mode=%s scan_period_ms=%lu odom=%s speed_mm_s=%lu\r\n",
       status.state, (long)status.heading_deg, (long)status.target_deg,
-      (unsigned long)status.distance_mm, status.mode, (unsigned long)status.scan_period_ms);
+      (unsigned long)status.distance_mm, status.mode, (unsigned long)status.scan_period_ms,
+      status.odometry, (unsigned long)status.speed_mm_s);
   }
   (void)Serial_Send(link, text);
 }
@@ -196,14 +203,16 @@ static void ProcessAvoidMonitor(uint32_t now)
     const char *rejoin_label = report.rejoin_path == AVOID_LEFT ? " rejoin_left=" : " rejoin_right=";
     bool checked_rejoin = report.rejoin_path != AVOID_PATH_COUNT;
     (void)snprintf(text, sizeof(text),
-                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s span_deg=%u center_deg=%d occ_lr=%u,%u edge_near=%u reason=%s pwm=%d,%d yaw_cdeg=%ld yaw_valid=%u votes=%u\r\n",
+                   "DATA AVOID_DECISION state=%s action=%s frame=%lu age_ms=%lu source=%s straight=%s left=%s right=%s%s%s span_deg=%u center_deg=%d occ_lr=%u,%u edge_near=%u reason=%s pwm=%d,%d yaw_cdeg=%ld yaw_valid=%u votes=%u mode=%s dv_mm_s=%lu coh_pct=%lu detail=%s pass_mm=%lu\r\n",
                    report.state, report.action, (unsigned long)report.frame_id,
                    (unsigned long)(now - report.completed_ms), report.combined ? "history" : "frame",
                    straight, left, right, checked_rejoin ? rejoin_label : "", checked_rejoin ? rejoin : "",
                    (unsigned)report.span_deg, (int)report.center_deg,
                    (unsigned)report.left_deg, (unsigned)report.right_deg, (unsigned)report.edge_near, report.reason,
                    (int)MX1919_GetApplied(0U), (int)MX1919_GetApplied(1U), (long)pose.yaw_cdeg,
-                   (unsigned)(pose.fresh && pose.yaw_valid), report.switch_votes);
+                   (unsigned)(pose.fresh && pose.yaw_valid), report.switch_votes, Avoid_GetStatus().mode,
+                   (unsigned long)pose.peak_dv_mm_s, (unsigned long)pose.coherence_pct, pose.detail,
+                   (unsigned long)report.pass_mm);
   }
   if (Serial_Send(LINK_PC, text)) {
     avoid_report_ms = now;
@@ -235,13 +244,13 @@ static void ImuStatus(SerialLink link, uint32_t now)
 static void ImuPoseReply(SerialLink link, uint32_t now)
 {
   ImuPoseStatus status = ImuPose_GetStatus(now);
-  char text[240];
+  char text[288];
   (void)snprintf(text, sizeof(text),
-    "DATA IMU_POSE cal=%s fresh=%u up=%u up_z_milli=%ld axes=%s yaw_valid=%u yaw_cdeg=%ld yaw_rate_mdps=%ld forward_mg=%ld left_mg=%ld detail=%s\r\n",
+    "DATA IMU_POSE cal=%s fresh=%u up=%u up_z_milli=%ld axes=%s yaw_valid=%u yaw_cdeg=%ld yaw_rate_mdps=%ld forward_mg=%ld left_mg=%ld detail=%s dv_mm_s=%lu coh_pct=%lu\r\n",
     status.calibration, (unsigned)status.fresh, (unsigned)status.up_known,
     (long)status.up_z_milli, status.forward_known ? "aligned" : "unset", (unsigned)status.yaw_valid,
     (long)status.yaw_cdeg, (long)status.yaw_rate_mdps, (long)status.forward_mg, (long)status.left_mg,
-    status.detail);
+    status.detail, (unsigned long)status.peak_dv_mm_s, (unsigned long)status.coherence_pct);
   (void)Serial_Send(link, text);
 }
 
@@ -358,14 +367,61 @@ static void ZigbeeSend(SerialLink link, const char *payload)
   (void)Serial_Send(link, submitted ? "OK ZIGBEE_QUEUED\r\n" : "ERR ZIGBEE_BUSY\r\n");
 }
 
+static void VisionReply(SerialLink link, uint32_t now)
+{
+  char text[256];
+  Vision_Status(text, sizeof(text), now);
+  if (Serial_Send(link, text) && link == LINK_PC) {
+    vision_report_ms = now;
+    vision_monitor = Vision_Active();
+  }
+}
+
 static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
 {
+  if (Mission_Active()) {
+    switch (cmd->kind) {
+      case CMD_CAR:
+        if (!cmd->values[0] && !cmd->values[1]) { Mission_Stop(); break; }
+        (void)Serial_Send(link,"ERR MISSION_BUSY\r\n"); return;
+      case CMD_STOP: case CMD_CAR_STOP: case CMD_ARM_STOP: case CMD_ARM_DISABLE:
+      case CMD_VISION_STOP: case CMD_AVOID_STOP: case CMD_LIDAR_STOP:
+        Mission_Stop(); break;
+      case CMD_ARM_ENABLE: case CMD_ARM_RESET: case CMD_ARM_PICK: case CMD_ARM_MOVE:
+      case CMD_AVOID_GOTO: case CMD_AVOID_START: case CMD_IMU_CAL_STILL: case CMD_IMU_CAL_FORWARD:
+      case CMD_LIDAR_START: case CMD_LIDAR_FRAME: case CMD_ZIGBEE_SEND:
+      case CMD_VISION_START: case CMD_VISION_DOCK: case CMD_VISION_WATCH:
+        (void)Serial_Send(link,"ERR MISSION_BUSY\r\n"); return;
+      default: break;
+    }
+  }
+  if (Vision_Active()) {
+    if (cmd->kind == CMD_CAR && !cmd->values[0] && !cmd->values[1]) {
+      CarStop();
+      (void)Serial_Send(link, "OK CAR\r\n");
+      return;
+    }
+    switch (cmd->kind) {
+      case CMD_CAR_STOP: case CMD_LIDAR_STOP: case CMD_ARM_STOP: case CMD_ARM_DISABLE:
+      case CMD_AVOID_STOP:
+        Vision_Stop();
+        break;
+      case CMD_CAR: case CMD_AVOID_START: case CMD_AVOID_GOTO: case CMD_ARM_ENABLE:
+      case CMD_ARM_RESET: case CMD_ARM_PICK: case CMD_ARM_MOVE: case CMD_LIDAR_START:
+      case CMD_IMU_CAL_STILL: case CMD_IMU_CAL_FORWARD: case CMD_LIDAR_FRAME:
+        (void)Serial_Send(link, "ERR VISION_BUSY\r\n");
+        return;
+      default: break;
+    }
+  }
   switch (cmd->kind) {
     case CMD_EMPTY:
       break;
     case CMD_HELP:
       (void)Serial_Send(link, "OK HELP\r\nping | status | stop | !\r\n"
+        "mission status | heading | stop | config CD F MM [L]\r\n"
         "car LEFT RIGHT [MS] | car stop\r\n"
+        "vision watch | dock [MM [PX]] | start [MM [PX]] | status | stop\r\n"
         "avoid goto X_MM Y_MM | avoid start [DEG] | avoid status | avoid stop\r\n"
         "arm enable | disable | status | stop | reset | pick\r\n"
         "arm move P1 P2 P3 P4 P5 P6 MS\r\n"
@@ -376,6 +432,32 @@ static void Dispatch(SerialLink link, const Command *cmd, uint32_t now)
       break;
     case CMD_PING:
       (void)Serial_Send(link, "OK PONG\r\n");
+      break;
+    case CMD_VISION_WATCH:
+    case CMD_VISION_START:
+    case CMD_VISION_DOCK:
+      if (link != LINK_PC) {
+        (void)Serial_Send(link, "ERR PC_ONLY\r\n");
+      } else if (car_active || Avoid_IsActive() || Arm_IsBusy() || ImuPose_IsCalibrating() ||
+                 exports[LINK_PC].active || exports[LINK_PI].active) {
+        (void)Serial_Send(link, "ERR BUSY\r\n");
+      } else {
+        const char *reply = Vision_Begin((uint16_t)cmd->values[0], (uint16_t)cmd->values[1],
+                                         cmd->kind == CMD_VISION_START, now);
+        if (reply[0] == 'O') {
+          vision_monitor = true;
+          vision_report_ms = now;
+        }
+        (void)Serial_Send(link, reply);
+      }
+      break;
+    case CMD_VISION_STOP:
+      Vision_Stop();
+      vision_monitor = false;
+      (void)Serial_Send(link, "OK VISION_STOP\r\n");
+      break;
+    case CMD_VISION_STATUS:
+      VisionReply(link, now);
       break;
     case CMD_STATUS:
       Status(link, now);
@@ -524,6 +606,33 @@ static void PollControl(SerialLink link)
     if (link == LINK_PI) RecordPiLine(line);
     char input[SERIAL_LINE_SIZE];
     strcpy(input, line);
+    if (link == LINK_PC && !strncmp(input,"mission ",8)) {
+      char reply[SERIAL_TX_SIZE];
+      if (!strcmp(input+8,"status")) Mission_Status(reply,sizeof reply,now);
+      else if (!strcmp(input+8,"heading")) Mission_Heading(reply,sizeof reply,now);
+      else if (!strcmp(input+8,"points")) { Mission_Points(); return; }
+      else if (!strcmp(input+8,"stop")) { Mission_Stop(); strcpy(reply,"OK MISSION_STOP\r\n"); }
+      else if (!strncmp(input+8,"config ",7)) Mission_Config(input+15,reply,sizeof reply);
+      else strcpy(reply,"ERR MISSION_COMMAND\r\n");
+      (void)Serial_Send(link,reply);
+      return;
+    }
+    if (link==LINK_PI && !strncmp(input,"P1 ",3)) {
+      char reply[96];
+      if (CheckEmergency()) return;
+      Mission_Camera(input,now,reply,sizeof reply);
+      (void)Serial_Send(link,reply);
+      return;
+    }
+    if (strncmp(input, "V1 ", 3) == 0) {
+      if (Mission_Active()) { (void)Serial_Send(link,"ERR USE_P1\r\n"); return; }
+      if (CheckEmergency()) return;
+      char reply[48];
+      if (link == LINK_PI) Vision_Receive(input, now, reply, sizeof(reply));
+      else strcpy(reply, "ERR PI_ONLY\r\n");
+      (void)Serial_Send(link, reply);
+      return;
+    }
     Command cmd = Command_Parse(input);
     if (!CheckEmergency()) Dispatch(link, &cmd, now);
   }
@@ -540,6 +649,7 @@ void RobotApp_Init(void)
   MPU6050_Begin(&hi2c1, now);
   BMM150_Begin(&hi2c2, now);
   Avoid_Init();
+  Mission_Init();
   (void)Serial_Send(LINK_PC, "READY CAR_ARM F407 protocol=1\r\n");
 }
 
@@ -561,6 +671,8 @@ void RobotApp_Process(void)
   LineResult received = Serial_ReadLine(LINK_ZIGBEE, HAL_GetTick(), &line);
   if (received == LINE_READY) {
     strcpy(zigbee_last, line);
+    if (!CheckEmergency()) Mission_Radio(line,HAL_GetTick(),
+        car_active || exports[LINK_PI].active || exports[LINK_PC].active || stop_ack);
     ++zigbee_lines;
     zigbee_rx_ms = HAL_GetTick();
   } else if (received == LINE_INVALID) {
@@ -569,14 +681,21 @@ void RobotApp_Process(void)
 
   Lidar_Process(HAL_GetTick());
   CheckEmergency();
-  MPU6050_Process(HAL_GetTick());
+  MPU6050_Process(HAL_GetTick(), Avoid_NeedsFastImu() || Vision_Active() || Mission_Active());
   CheckEmergency();
   ImuPose_Process(HAL_GetTick());
   BMM150_Process(HAL_GetTick());
   CheckEmergency();
   Avoid_Process(HAL_GetTick());
   CheckEmergency();
+  Vision_Process(HAL_GetTick());
+  CheckEmergency();
+  Mission_Process(HAL_GetTick());
+  CheckEmergency();
+  if (vision_monitor && (!Vision_Active() || HAL_GetTick() - vision_report_ms >= 250U) &&
+      !exports[LINK_PC].active && Serial_CanWrite(LINK_PC)) VisionReply(LINK_PC, HAL_GetTick());
   ProcessAvoidMonitor(HAL_GetTick());
+  if (!exports[LINK_PC].active && !stop_ack) Mission_DebugPoll(HAL_GetTick());
   ProcessPiMonitor();
   (void)HAL_IWDG_Refresh(&hiwdg);
 }

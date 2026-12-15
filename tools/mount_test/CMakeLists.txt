@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(test_mount LANGUAGES CXX)
+add_executable(test_mount test_mount.cpp)
+target_include_directories(test_mount PRIVATE "${CMAKE_BINARY_DIR}" ../../App/Inc ../../../mission_wand/wand-bench/src)
+enable_testing()
+add_test(NAME test_mount COMMAND test_mount)

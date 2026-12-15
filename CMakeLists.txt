@@ -30,6 +30,8 @@ target_sources(${PROJECT_NAME} PRIVATE
     App/Src/robot_app.c
     App/Src/rplidar_protocol.c
     App/Src/serial_link.c
+    App/Src/vision_pick.c
+    App/Src/mission.c
     Core/Src/servo_motion.c
 )
 

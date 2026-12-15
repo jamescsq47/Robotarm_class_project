@@ -20,7 +20,7 @@ add_robot_test(test_robot
     test_robot.c ../App/Src/robot_app.c ../App/Src/serial_link.c ../App/Src/arm.c ../App/Src/avoid.c
     ../App/Src/command.c ../App/Src/mx1919.c ../Core/Src/servo_motion.c
     ../App/Src/lidar_link.c ../App/Src/rplidar_protocol.c ../App/Src/mpu6050.c ../App/Src/bmm150.c
-    ../App/Src/imu_pose.c)
+    ../App/Src/imu_pose.c ../App/Src/vision_pick.c ../App/Src/mission.c)
 if(NOT MSVC)
     target_link_libraries(test_robot PRIVATE m)
 endif()
@@ -28,7 +28,18 @@ add_robot_test(test_lidar_protocol test_lidar_protocol.c ../App/Src/rplidar_prot
 add_robot_test(test_arm_pwm test_arm_pwm.c)
 add_robot_test(test_avoid test_avoid.c ../App/Src/avoid.c ../App/Src/imu_pose.c)
 add_robot_test(test_imu_pose test_imu_pose.c ../App/Src/imu_pose.c)
+add_robot_test(test_auto_heading test_auto_heading.c ../App/Src/auto_heading.c)
 if(NOT MSVC)
+    target_link_libraries(test_auto_heading PRIVATE m)
+endif()
+add_robot_test(test_vision_pick test_vision_pick.c ../App/Src/vision_pick.c ../App/Src/arm.c ../Core/Src/servo_motion.c)
+add_robot_test(test_mission test_mission.c ../App/Src/mission.c ../App/Src/vision_pick.c ../App/Src/arm.c ../Core/Src/servo_motion.c)
+add_robot_test(test_mission_mount test_mission.c ../App/Src/mission.c ../App/Src/vision_pick.c ../App/Src/arm.c ../Core/Src/servo_motion.c)
+target_include_directories(test_mission_mount BEFORE PRIVATE fitted)
+if(NOT MSVC)
+    target_link_libraries(test_mission_mount PRIVATE m)
+    target_link_libraries(test_mission PRIVATE m)
     target_link_libraries(test_avoid PRIVATE m)
     target_link_libraries(test_imu_pose PRIVATE m)
+    target_link_libraries(test_vision_pick PRIVATE m)
 endif()

@@ -98,12 +98,22 @@ Command Command_Parse(char *line)
     {"zigbee", "status", CMD_ZIGBEE_STATUS},
     {"pi", "on", CMD_PI_ON}, {"pi", "off", CMD_PI_OFF}, {"pi", "last", CMD_PI_LAST},
     {"avoid", "stop", CMD_AVOID_STOP}, {"avoid", "status", CMD_AVOID_STATUS},
+    {"vision", "watch", CMD_VISION_WATCH}, {"vision", "status", CMD_VISION_STATUS},
+    {"vision", "stop", CMD_VISION_STOP},
     {"imu", "pose", CMD_IMU_POSE}
   };
   char *first = Word(&line);
   if (*first == '\0') return (Command){.kind = CMD_EMPTY};
   if (Equal(first, "car") || Equal(first, "m")) return ParseCar(line);
   char *second = Word(&line);
+  if (Equal(first, "vision") && (Equal(second, "start") || Equal(second, "dock"))) {
+    int32_t mm = 117, px = 0; /* 130 mm to jaw centre minus 26/2 mm */
+    if (*SkipSpace(line) && !Number(Word(&line), 105, 600, &mm)) return (Command){.kind = CMD_RANGE};
+    if (*SkipSpace(line) && !Number(Word(&line), 20, 960, &px)) return (Command){.kind = CMD_RANGE};
+    if (*SkipSpace(line) != '\0') return (Command){.kind = CMD_INVALID};
+    return (Command){.kind = Equal(second, "start") ? CMD_VISION_START : CMD_VISION_DOCK,
+                     .values = {(int16_t)mm, (int16_t)px}};
+  }
   if (Equal(first, "imu") && Equal(second, "cal")) {
     char *mode = Word(&line);
     if (*SkipSpace(line) == '\0') {
