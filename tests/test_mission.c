@@ -41,8 +41,9 @@ bool BMM150_GetSample(uint32_t t, BMM150_Sample *s, uint32_t *age)
 {
   (void)t; *age=0;
   float h=(float)compass*.0001745329252f;
-  s->x_nt=(int32_t)lroundf(horizontal_nt*cosf(h));
-  s->y_nt=(int32_t)lroundf(horizontal_nt*sinf(h));
+  /* The sensor sees magnetic north on its +Y axis when the car faces north. */
+  s->x_nt=(int32_t)lroundf(-horizontal_nt*sinf(h));
+  s->y_nt=(int32_t)lroundf(horizontal_nt*cosf(h));
   s->z_nt=42000;
   s->heading_cdeg=compass;
 #if MISSION_MOUNT_TAG
@@ -172,8 +173,8 @@ int main(void)
 #if MISSION_MOUNT_TAG
   assert(strstr(answer,"map_cdeg=9000 "));
 #else
-  assert(strstr(answer,"map_cdeg=9000 ") && strstr(answer,"model=x_forward"));
-  expect("ref=x_forward");
+  assert(strstr(answer,"map_cdeg=9000 ") && strstr(answer,"model=y_forward x_offset_cdeg=9000"));
+  expect("ref=y_forward");
 #endif
   Mission_Stop();
   begin(9000); assert(nav.goal_x_mm==150 && nav.goal_y_mm==2850);
@@ -246,7 +247,7 @@ int main(void)
     assert(strstr(logs,"name=CAR_EST ") && !strstr(logs,"name=TARGET"));
     Mission_Radio(b,tick,false);
     for(int i=0;i<19;i++) { step(0,0,0,2000); Mission_DebugPoll(tick); }
-    expect("ref=x_forward");
+    expect("ref=y_forward");
     assert(strstr(logs,"name=TARGET north_mm=2850 west_mm=-1000 up_mm=-1000"));
     assert(strstr(logs,"name=CAR ") && strstr(logs,"DATA ROUTE"));
     assert(driving && nav.goal_x_mm==150+(k==0?2850:k==2?-2850:0));

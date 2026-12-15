@@ -13,12 +13,12 @@ cmake --preset Release
 cmake --build build/Release -j 8
 ```
 
-断开车轮和机械臂动力，用 ST-LINK 通过 SWD 写入并校验 `build/Release/car_and_arm.hex`。只给 F407 烧这个文件。默认 BMM150 水平放置，+X 朝车头，+Y 朝左。安装偏角为零，不需要旋转小车标定。
+断开车轮和机械臂动力，用 ST-LINK 通过 SWD 写入并校验 `build/Release/car_and_arm.hex`。只给 F407 烧这个文件。默认 BMM150 水平放置，+Y 朝车头，+X 朝右。固件已处理 90° 安装偏角，额外修正量保持 0，不需要旋转小车标定。
 
 ## 首次联调
 
 1. 按 [接线表](MISSION.md#接线) 连接模块。Zigbee 用 PC12/PD2，9600。树莓派用 PD5/PD6，115200。可选电脑 USB-TTL 用 PB10/PB11，115200、8N1、文本加 CRLF。
-2. 让同学启动树莓派的 `--mission` 程序。先保持动力断开，发 `ping`、`mission heading`、`pi last`，分别确认 PONG、model=x_forward 和递增的 P1 帧。用 `pi on` 可监看数据，`pi off` 可关闭。
+2. 让同学启动树莓派的 `--mission` 程序。先保持动力断开，发 `ping`、`mission heading`、`pi last`，分别确认 PONG、`model=y_forward x_offset_cdeg=9000` 和递增的 P1 帧。用 `pi on` 可监看数据，`pi off` 可关闭。
 3. 实车运行前清空运动区域，确认上电姿态和接线。恢复动力后，魔杖键 1 测车心正前 150 mm 的地面，键 2 测红盒底部中心。收到第二点后小车会自行出发。正常任务不用发 `vision start` 或 `avoid start`。
 4. 用 `mission points` 看测点，`mission status` 看阶段，`!` 急停。对接目标是雷达距盒前表面 117 mm。只有相机确认抬起后才返航。到家后托住盒子，按住魔杖键 3 两秒再松开。
 

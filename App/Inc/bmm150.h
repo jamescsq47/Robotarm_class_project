@@ -7,7 +7,7 @@
 
 typedef struct {
   int32_t x_nt, y_nt, z_nt;
-  int32_t heading_cdeg; /* Flat sensor, clockwise from magnetic north; -1 if undefined. */
+  int32_t heading_cdeg; /* Car +Y forward, +X right. Clockwise from magnetic north, -1 if undefined. */
 } BMM150_Sample;
 
 void BMM150_Begin(I2C_HandleTypeDef *i2c, uint32_t now);

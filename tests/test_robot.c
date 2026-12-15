@@ -24,6 +24,8 @@ IWDG_HandleTypeDef hiwdg;
 
 static bool imu_present, servo_signal, pc_tx_busy;
 static bool mag_present, mag_ready;
+static bool mag_cardinal_test;
+static int16_t mag_raw_x, mag_raw_y;
 static uint8_t last_lidar_command;
 static uint8_t *lidar_rx;
 static uint16_t lidar_len;
@@ -82,10 +84,15 @@ HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *bus, uint16_t addr, uint16
   if (bus == &hi2c2) {
     assert(addr == (0x13U << 1U));
     if (!mag_present) return HAL_ERROR;
-    const uint8_t trim_x1y1[] = {4, 254};
+    const uint8_t trim_x1y1[] = {mag_cardinal_test ? 0 : 4, mag_cardinal_test ? 0 : 254};
     const uint8_t trim_z4x2y2[] = {23, 0, 0, 0};
     const uint8_t trim_z2_to_xy1[] = {0, 4, 0, 128, 0, 4, 0, 0, 0, 0};
-    const uint8_t measurement[] = {0, 4, 128, 253, 114, 0, mag_ready ? 1 : 0, 16};
+    uint8_t measurement[] = {0, 4, 128, 253, 114, 0, mag_ready ? 1 : 0, 16};
+    if (mag_cardinal_test) {
+      uint16_t raw_x=(uint16_t)(mag_raw_x*8), raw_y=(uint16_t)(mag_raw_y*8);
+      measurement[0]=(uint8_t)raw_x; measurement[1]=(uint8_t)(raw_x>>8);
+      measurement[2]=(uint8_t)raw_y; measurement[3]=(uint8_t)(raw_y>>8);
+    }
     switch (reg) {
       case 0x40: assert(length == 1U); data[0] = 0x32; break;
       case 0x5D: assert(length == sizeof(trim_x1y1)); memcpy(data, trim_x1y1, length); break;
@@ -417,9 +424,9 @@ static void TestMagnetometer(void)
 
   Send(&huart3, "mag\r\n");
   assert(strstr(pc, "DATA MAG addr=0x13") &&
-         strstr(pc, "field_nt=42000,-26000,34000 heading_cdeg=32824"));
+         strstr(pc, "field_nt=42000,-26000,34000 heading_cdeg=23824"));
   Send(&huart3, "mission heading\r\n");
-  assert(strstr(pc, "map_cdeg=32824 ") && strstr(pc, "model=x_forward x_offset_cdeg=0"));
+  assert(strstr(pc, "map_cdeg=23824 ") && strstr(pc, "model=y_forward x_offset_cdeg=9000 trim_cdeg=0"));
   Send(&huart2, "mag\n");
   assert(strstr(pi, "DATA MAG addr=0x13"));
 
@@ -432,11 +439,25 @@ static void TestMagnetometer(void)
   Send(&huart3, "imu\r\n");
   assert(strstr(pc, "DATA IMU addr=0x69"));
 
+  /* On reconnect the chip reloads its trim. Feed actual packed sensor
+     registers through the driver and both UART commands for N, E, S, W. */
+  mag_cardinal_test=true;
   mag_ready = true;
   Step(2001U);
   for (unsigned i = 0U; i < 12U; ++i) Step(10U);
-  Send(&huart3, "mag\r\n");
-  assert(strstr(pc, "DATA MAG addr=0x13"));
+  static const int16_t xy[][2]={{0,64},{-64,0},{0,-64},{64,0},{-64,64},{64,64}};
+  static const int expected[]={0,9000,18000,27000,4500,31500};
+  for (unsigned k=0;k<sizeof expected/sizeof expected[0];++k) {
+    mag_raw_x=xy[k][0]; mag_raw_y=xy[k][1];
+    for (unsigned i=0;i<5;++i) Step(10U);
+    char key[40];
+    Send(&huart3, "mag\r\n");
+    snprintf(key,sizeof key,"heading_cdeg=%d\r\n",expected[k]);
+    assert(strstr(pc,key));
+    Send(&huart3, "mission heading\r\n");
+    snprintf(key,sizeof key,"map_cdeg=%d ",expected[k]);
+    assert(strstr(pc,key));
+  }
 }
 
 static void TestPiMonitor(void)

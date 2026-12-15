@@ -83,7 +83,9 @@ static bool Convert(const uint8_t data[8])
   sample.z_nt = (int32_t)lroundf(z * 1000.0f);
   sample.heading_cdeg = -1;
   if (sample.x_nt != 0 || sample.y_nt != 0) {
-    int32_t angle = (int32_t)lroundf(atan2f(y, x) * 5729.57795f);
+    /* Level car mount: forward = +Y, left = -X. Preserve the sensor axes
+       in field_nt and rotate only the clockwise magnetic heading. */
+    int32_t angle = (int32_t)lroundf(atan2f(-x, y) * 5729.57795f);
     sample.heading_cdeg = angle < 0 ? angle + 36000 : angle;
   }
   return true;

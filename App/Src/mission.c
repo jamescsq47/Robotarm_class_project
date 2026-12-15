@@ -5,7 +5,7 @@
 #include "mount_heading.h"
 #define HEADING_MODEL "fixed"
 #else
-#define HEADING_MODEL "x_forward"
+#define HEADING_MODEL "y_forward"
 #endif
 #include "arm.h"
 #include "avoid.h"
@@ -228,8 +228,8 @@ static bool MapHeading(BMM150_Sample sample, float *angle)
   float a;
   if (!MountHeading(&fit,field,&a)) return false;
 #else
-  /* Level SEN0529: +X forward, +Y left. The driver reports atan2(Y,X)
-     clockwise from magnetic north. Use the same 5 uT floor as the wand. */
+  /* The driver already reports the vehicle heading for +Y forward, +X right.
+     Apply only the optional fine trim, never the mounting rotation twice. */
   if (sample.heading_cdeg<0 || sample.heading_cdeg>=36000 ||
       hypotf((float)sample.x_nt,(float)sample.y_nt)<5000.f) return false;
   float a=sample.heading_cdeg*RAD_CDEG;
@@ -249,7 +249,7 @@ void Mission_Heading(char *out, size_t size, uint32_t now)
   }
   snprintf(out,size,"DATA HEADING mount=%ld map_cdeg=%ld age_ms=%lu model=%s x_offset_cdeg=%s trim_cdeg=%ld\r\n",
            (long)MISSION_MOUNT_TAG,(long)Normal((int32_t)lroundf(a/RAD_CDEG)),(unsigned long)age,
-           HEADING_MODEL,MISSION_MOUNT_TAG?"NA":"0",(long)trim);
+           HEADING_MODEL,MISSION_MOUNT_TAG?"NA":"9000",(long)trim);
 }
 
 /* Each leg takes its own stationary compass fix, including after pickup. */

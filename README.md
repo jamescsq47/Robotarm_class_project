@@ -90,9 +90,9 @@ IOC 的 User Label 写的是线对面模块的端口。有线模块的 GND 与 S
 
 普通命令以 CR、LF 或 CRLF 结束，最长 191 个字符。控制口把 `!` 保留为停车字符。收到时会清除两路控制口当时排队的指令，并中止当前运动。UART 错误或坏行会丢弃损坏输入并停止运动。DL-20 的接收文本保存在状态中供查询，支持原 MagicWand 的文本遥测格式。无线端输入仅作为数据处理。设备未接或数据过期时，查询会返回 `ERR` 或显式的过期状态。雷达和 IMU 数据可供树莓派使用，小车移动由串口命令控制。
 
-`mag` 回包形如 `DATA MAG addr=0x13 age_ms=12 field_nt=42000,-26000,34000 heading_cdeg=32824`。`field_nt` 是经芯片出厂参数补偿的 X、Y、Z 磁场，单位为 nT，1000 nT 为 1 µT。模块水平安装、+X 朝车头且 +Y 朝左时，`heading_cdeg` 为从磁北顺时针计的航向，除以 100 得到度数。水平磁场分量为零时返回 `-1`。模块缺失、读数无效或数据过期时返回 `ERR MAG_UNAVAILABLE`。
+`mag` 回包形如 `DATA MAG addr=0x13 age_ms=12 field_nt=42000,-26000,34000 heading_cdeg=23824`。`field_nt` 是经芯片出厂参数补偿的 X、Y、Z 磁场，单位为 nT，1000 nT 为 1 µT。模块水平安装、+Y 朝车头且 +X 朝右时，`heading_cdeg` 为从磁北顺时针计的航向，除以 100 得到度数。水平磁场分量为零时返回 `-1`。模块缺失、读数无效或数据过期时返回 `ERR MAG_UNAVAILABLE`。
 
-魔杖联动任务直接使用上述安装方向，默认偏角 0°，无需转圈标定。发送 `mission heading` 可查看实时磁航向和 `model=x_forward`。装车时请避开磁干扰，倾斜和附近铁件可能引起角度偏差。操作流程见 [MISSION.md](MISSION.md)。
+魔杖联动任务按 `atan2(−X, Y)` 计算车头磁航向，无需转圈标定。发送 `mission heading` 可查看 `model=y_forward x_offset_cdeg=9000 trim_cdeg=0`。+X 相对车头顺时针 90° 的安装关系已计入，默认修正量保持 0。装车时请避开磁干扰，倾斜和附近铁件可能引起角度偏差。操作流程见 [MISSION.md](MISSION.md)。
 
 ## MPU6050 安装校准
 
