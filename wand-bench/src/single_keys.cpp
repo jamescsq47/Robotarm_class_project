@@ -87,6 +87,9 @@ struct ShotDirections {
     const char *estimate(Vector &result) const {
         if (!valid) return "NO_POSE_DATA";
         float length=norm(sum);
+#if WAND_MISSION
+        if (valid<4 || length < 0.997f*valid) return "HOLD_STILL";
+#endif
         if (!(length>0.00001f)) return "NO_MEAN_DIRECTION";
         result=scale(sum,1.0f/length);
         return nullptr;
@@ -146,6 +149,9 @@ void requestShot(int key) {
     if (queued>=0 || phase==Phase::WaitRange || phase==Phase::WaitPose) { reject("BUSY"); return; }
     queued=key;
 }
+#if WAND_MISSION
+#include "mission_link.h"
+#endif
 void writeCoordinates(Print &out, Vector point, char separator) {
     out.print(point.x,4);
     out.print(separator); out.print(point.y,4);
@@ -174,24 +180,39 @@ void finishShot() {
     }
 #endif
     if (count==1) firstShotTime=millis();
+#if WAND_MISSION
+    if (count==1) Mission::begin(scale(shots[0].beam,-shots[0].metres));
+#endif
     terminal.print(count==1 ? "CAR_M=" : "TARGET_M="); terminal.println(candidate.metres,4);
-    terminal.print("V_NW "); terminal.print(candidate.metres*candidate.beam.x,4);
+#if WAND_MISSION && MISSION_MOUNT_TAG
+    terminal.print("V_XY ");
+#else
+    terminal.print("V_NW ");
+#endif
+    terminal.print(candidate.metres*candidate.beam.x,4);
     terminal.print(' '); terminal.println(candidate.metres*candidate.beam.y,4);
     terminal.print("V_UP "); terminal.println(candidate.metres*candidate.beam.z,4);
     if (count==2) {
-        // Local origin is the first laser spot. Units are metres, axes north/west/up.
+        // First laser spot is the origin. Components in the shared frame, metres.
         Vector wand=scale(shots[0].beam,-shots[0].metres);
         Vector second=scale(shots[1].beam,shots[1].metres);
         Vector target={wand.x+second.x,wand.y+second.y,wand.z+second.z};
-#if WAND_PAIR_UART
+#if WAND_MISSION
+        Mission::points(wand,target);
+#elif WAND_PAIR_UART
         pairPort.print("POINTS_A_NWU_M,");
         writeCoordinates(pairPort,wand,',');
         pairPort.print(',');
         writeCoordinates(pairPort,target,',');
         pairPort.println();
 #endif
+#if WAND_MISSION && MISSION_MOUNT_TAG
+        printPoint("WAND_FROM_A_MAP ",wand);
+        printPoint("TARGET_FROM_A_MAP ",target);
+#else
         printPoint("WAND_FROM_A_NWU ",wand);
         printPoint("TARGET_FROM_A_NWU ",target);
+#endif
     }
     terminal.println(count==1 ? "NEXT=K2" : "PAIR_READY");
     cue(1);
@@ -252,8 +273,14 @@ void receiveLaser() {
         rx.reset(); rangeDone(NAN,true);
     }
 }
+#if WAND_MISSION && !MISSION_MOUNT_TAG
+#include "mount_setup.h"
+#endif
 void setup() {
     terminal.begin(115200); laser.begin(9600);
+#if WAND_MISSION
+    terminal.print("MOUNT="); terminal.println(MISSION_MOUNT_TAG);
+#endif
 #if WAND_PAIR_UART
     pairPort.begin(9600);
 #endif
@@ -263,6 +290,9 @@ void setup() {
     Wire.setSDA(PB7); Wire.setSCL(PB6); Wire.begin(); Wire.setClock(100000);
     delay(300); poseOK=beginPose(&terminal);
     terminal.println(poseOK?"POSE_INIT_OK":"POSE_INIT_FAILED");
+#if WAND_MISSION && !MISSION_MOUNT_TAG
+    MountSetup::begin();
+#endif
 #if WAND_GYRO_COMPARE
     gyroTurn.begin();
     terminal.println(gyroTurn.enabled?"GYRO_CAL HOLD_STILL":"GYRO_INIT_FAILED");
@@ -279,7 +309,20 @@ void setup() {
     }
     terminal.println("NEXT=K1"); setLight(false);
 }
+void handleLong(int key) {
+#if WAND_MISSION
+    // A completed pair cannot be edited while the vehicle is navigating.
+    if (!key || count==2 || !Mission::active) {
+        Mission::reset();
+        key=0;
+    }
+#endif
+    resetPoints(key);
+}
 void loop() {
+#if WAND_MISSION
+    Mission::poll();
+#endif
 #if WAND_GYRO_COMPARE
     gyroTurn.update(terminal);
 #endif
@@ -289,7 +332,10 @@ void loop() {
         if (!edge) continue;
         terminal.print('K'); terminal.print(i+1); terminal.println(edge==1?" DOWN":" UP");
         if (i==2) {
-#if WAND_ROCKER
+#if WAND_MISSION
+            if (edge==1) Mission::button();
+            else if (edge==-1) Mission::buttonUp();
+#elif WAND_ROCKER
             wantLight(edge==1);
 #else
             if (edge==1) wantLight(!desired);
@@ -300,13 +346,17 @@ void loop() {
             uint32_t held=now-holds[i].started;
             terminal.print(i==0 ? "K1_HELD_MS=" : "K2_HELD_MS="); terminal.println(held);
             if (holds[i].handled) continue;
-            if (held>=longPressMs) resetPoints(i);
+            if (held>=longPressMs) handleLong(i);
+#if WAND_MISSION
+            else if (i==1 && (!Mission::active || !Mission::gotA || Mission::cancel))
+                reject("WAIT_CAR_READY_OR_RESET");
+#endif
             else requestShot(i);
         }
     }
     for (int i=0;i<2;++i) {
         if (keys[i].down && !holds[i].handled && now-holds[i].started>=longPressMs) {
-            holds[i].handled=true; resetPoints(i);
+            holds[i].handled=true; handleLong(i);
         }
     }
     receiveLaser(); serviceIdle();
@@ -322,7 +372,11 @@ void loop() {
     if ((request=='p' || request=='v') && poseReadAllowed && !pulses && poseOK) {
         Vector beam;
         if (readBeam(beam,true,terminal) && request=='v') {
+#if WAND_MISSION && MISSION_MOUNT_TAG
+            terminal.print("BEAM_MAP ");
+#else
             terminal.print("BEAM_NWU ");
+#endif
             writeCoordinates(terminal,beam,' ');
             terminal.println();
         }

@@ -1,5 +1,7 @@
 # 魔杖固件与两点重建
 
+**本地三板任务请读 [MISSION.md](../MISSION.md)**。当前默认环境是 `mission_f103`，PB10 发、PB11 收，两根都要接。按键 1、2 完成测点后直接出发，按键 3 在任务中取消。下文记录独立测试环境的旧协议。
+
 此目录独立使用 PlatformIO，车端工程沿用 arm_and_car。当前硬件是 STM32F103C8T6，杖头沿 MPU 的 −X。磁力计保持原安装方向。水平偏置采用本机 2026-12-13 的四方向标定，Z 仍用旧值，换装后需要复测。
 
 ## 编译与调试
@@ -11,7 +13,7 @@ pio run -e single_keys_b10
 pio run -e single_keys_b10 -t upload
 ```
 
-务必指定 single_keys_b10。默认的 core_pose 仅用于台架测试。
+仅复现旧的单向传输时指定 single_keys_b10。
 
 - MPU 和磁力计共用 B6（SCL）、B7（SDA）。地址分别为 0x68 和 0x13。
 - 激光测距用 A9 发、A10 收，9600。电脑调试用 A2 发、A3 收，115200。各设备共地。
