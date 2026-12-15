@@ -17,7 +17,8 @@ constexpr uint32_t debounceMs = 25;
 constexpr uint32_t beepOnMs = 180;
 constexpr uint32_t beepGapMs = 260;
 constexpr uint32_t poseIntervalMs = 100;  // BMM150 updates at 10 Hz.
-constexpr uint32_t rangeTimeoutMs = 4000;
+constexpr uint32_t rangeTimeoutMs = 15000;
+uint32_t poseRetryAt=0;
 constexpr uint32_t lightTimeoutMs = 1200;
 constexpr uint32_t lightRetryMs = 1000;
 
@@ -50,10 +51,14 @@ struct Shot { float metres; Vector beam; };
 Shot shots[2]{}, candidate{};
 unsigned count=0;
 uint32_t firstShotTime=0;
+#if WAND_STREAM_PAIR
+void showProgress(uint32_t now);
+#else
 void showProgress(uint32_t now) {
     bool lit = count==2 || (count==1 && (now-firstShotTime)%1000 < 500);
     digitalWrite(PC13,lit ? LOW : HIGH);
 }
+#endif
 enum class Phase { Idle, WaitLight, WaitRange, WaitPose };
 Phase phase=Phase::Idle;
 Packet rx;
@@ -75,11 +80,13 @@ struct ShotDirections {
         last=millis();
         ++attempts;
         Vector v;
-        if (!pulses && readBeam(v,false,terminal)) {
+        if (pulses) terminal.println("POSE_DROP FEEDBACK");
+        else if (readBeam(v,true,terminal,nullptr,true)) {
             sum.x+=v.x; sum.y+=v.y; sum.z+=v.z;
             ++valid;
         }
         if (attempts==frameCount) {
+            if (!valid) poseOK=false;
             terminal.print("POSE_SAMPLES valid="); terminal.print(valid);
             terminal.print(" total="); terminal.println(attempts);
         }
@@ -108,13 +115,14 @@ void tickSound(uint32_t now) {
     digitalWrite(buzzerPin, elapsed < lastBeepEnd && elapsed % period < beepOnMs ? LOW : HIGH);
     if (elapsed >= lastBeepEnd + 100) pulses=0;
 }
+void reject(const char *why) {
+    terminal.print("FAIL "); terminal.println(why); cue(3);
+}
+#if !WAND_STREAM_PAIR
 void setLight(bool on) {
     lightBackoff=false;
     lightCommand=on; phase=Phase::WaitLight; commandTime=millis();
     sendRangeCommand(laser,5,on);
-}
-void reject(const char *why) {
-    terminal.print("FAIL "); terminal.println(why); cue(3);
 }
 void resetPoints(int key) {
     if (key==1 && count==0) { reject("NEED_FIRST_POINT"); return; }
@@ -146,6 +154,7 @@ void requestShot(int key) {
     if (queued>=0 || phase==Phase::WaitRange || phase==Phase::WaitPose) { reject("BUSY"); return; }
     queued=key;
 }
+#endif
 void writeCoordinates(Print &out, Vector point, char separator) {
     out.print(point.x,4);
     out.print(separator); out.print(point.y,4);
@@ -196,6 +205,9 @@ void finishShot() {
     terminal.println(count==1 ? "NEXT=K2" : "PAIR_READY");
     cue(1);
 }
+#if WAND_STREAM_PAIR
+#include "stream_pair.h"
+#else
 void serviceIdle() {
     if (phase!=Phase::Idle) return;
     if (queued<0 || pulses || rangeNeedsSync) {
@@ -235,7 +247,16 @@ void lightFault() {
 }
 void receiveLaser() {
     while (laser.available()) {
-        if (!rx.feed(laser.read())) continue;
+        uint8_t b=laser.read();
+        terminal.print("LASER_RX ");
+        if (b<16) terminal.print('0');
+        terminal.println(b,HEX);
+        if (!rx.feed(b)) continue;
+        if (rx.bytes[2]==0x82) {
+            terminal.print(phase==Phase::WaitRange ? "LASER_DATA " : "LASER_LATE ");
+            for (unsigned i=3;i+1<rx.size;++i) terminal.write(rx.bytes[i]);
+            terminal.println();
+        }
         if (phase==Phase::WaitLight && rx.bytes[2]==0x85) {
             if (rx.bytes[3]==1) {
                 lightKnown=true; confirmed=lightCommand; phase=Phase::Idle; rangeNeedsSync=false;
@@ -262,6 +283,8 @@ void setup() {
     digitalWrite(PC13,HIGH); pinMode(PC13,OUTPUT);
     Wire.setSDA(PB7); Wire.setSCL(PB6); Wire.begin(); Wire.setClock(100000);
     delay(300); poseOK=beginPose(&terminal);
+    poseRetryAt=millis();
+    terminal.println("WAND_RANGE_TIMEOUT_MS=15000");
     terminal.println(poseOK?"POSE_INIT_OK":"POSE_INIT_FAILED");
 #if WAND_GYRO_COMPARE
     gyroTurn.begin();
@@ -310,6 +333,13 @@ void loop() {
         }
     }
     receiveLaser(); serviceIdle();
+    if (!poseOK && phase==Phase::Idle && !pulses && queued<0 &&
+        millis()-poseRetryAt>=3000 && !keys[0].down && !keys[1].down) {
+        terminal.println("POSE_RETRY");
+        poseOK=beginPose(&terminal);
+        poseRetryAt=millis();
+        terminal.println(poseOK ? "POSE_RECOVERED" : "POSE_RETRY_FAILED");
+    }
     if ((phase==Phase::WaitRange || phase==Phase::WaitPose) &&
         directions.attempts<ShotDirections::frameCount && millis()-directions.last>=poseIntervalMs) {
         directions.sample();
@@ -328,3 +358,4 @@ void loop() {
         }
     }
 }
+#endif

@@ -92,13 +92,17 @@ inline Vector inWandFrame(Vector sensorRow) {
     return sensorRow;
 #endif
 }
-inline bool readBeam(Vector &beam, bool report, HardwareSerial &out, MapAxes *axes=nullptr) {
+inline bool readBeam(Vector &beam, bool report, HardwareSerial &out, MapAxes *axes=nullptr, bool handheld=false) {
+    auto fail = [&](const char *reason) {
+        if (handheld || report) { out.print("POSE_DROP "); out.println(reason); }
+        return false;
+    };
     uint8_t data[6];
-    if (!imuRead(0x3b, data, 6)) return false;
+    if (!imuRead(0x3b, data, 6)) return fail("MPU_READ");
     const auto accel = [&](int i) { return int16_t(data[i]*256u + data[i+1])/16384.f; };
     Vector up{accel(0), accel(2), accel(4)};
     magnetWire.beginTransmission(magnetAddress);
-    if (magnetWire.endTransmission()) return false;
+    if (magnetWire.endTransmission()) return fail("MAG_I2C");
     const auto field = magnet.getGeomagneticData();
     if (report) {
         out.print("ACC_G "); out.print(up.x); out.print(' '); out.print(up.y);
@@ -116,11 +120,12 @@ inline bool readBeam(Vector &beam, bool report, HardwareSerial &out, MapAxes *ax
     m.z = -m.z;
 #endif
     float g = norm(up);
-    if (!(g > 0.90f && g < 1.10f && norm(m) > 10 && norm(m) < 100)) return false;
+    if (!(g > (handheld ? 0.80f : 0.90f) && g < (handheld ? 1.20f : 1.10f))) return fail("ACC_NORM");
+    if (!(norm(m) > 10 && norm(m) < 100)) return fail("MAG_NORM");
     up = scale(up, 1/g);
     Vector west = cross(up, m);
     float h = norm(west);
-    if (h < 5) return false;
+    if (h < 5) return fail("MAG_HORIZONTAL");
     west = scale(west, 1/h);
     Vector north = cross(west, up);
     const MapAxes wandAxes{inWandFrame(north), inWandFrame(west), inWandFrame(up)};
